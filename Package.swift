@@ -5,7 +5,7 @@ let package = Package(
     name: "Ratok",
     platforms: [.macOS(.v14)],
     products: [.executable(name: "Ratok", targets: ["Ratok"])],
-    dependencies: [.package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.0")],
+    dependencies: [.package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1")],
     targets: [
         .target(name: "UsageCore"),
         .executableTarget(name: "Ratok", dependencies: ["UsageCore", .product(name: "Sparkle", package: "Sparkle")], resources: [.process("Resources")], swiftSettings: [
