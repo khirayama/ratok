@@ -33,9 +33,6 @@ public enum Tool: String, CaseIterable, Sendable, Identifiable {
 public enum UsagePeriod: String, CaseIterable, Sendable, Identifiable {
     case today, week, month, thisMonth
     public var id: String { rawValue }
-    public var title: String {
-        switch self { case .today: "今日"; case .week: "7日間"; case .month: "30日間"; case .thisMonth: "今月" }
-    }
     public func start(now: Date, calendar: Calendar = .current) -> Date {
         let day = calendar.startOfDay(for: now)
         let days: Int
@@ -186,15 +183,6 @@ public struct LimitSnapshot: Codable, Sendable, Equatable {
 public enum UsageGrouping: String, CaseIterable, Sendable, Identifiable {
     case model, effort, modelAndEffort, tool, toolAndModel
     public var id: String { rawValue }
-    public var title: String {
-        switch self {
-        case .model: "モデル別"
-        case .effort: "effort別"
-        case .modelAndEffort: "モデル×effort"
-        case .tool: "ツール別"
-        case .toolAndModel: "ツール×モデル"
-        }
-    }
 }
 
 public struct UsageGroup: Hashable, Sendable {

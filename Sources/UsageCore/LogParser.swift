@@ -24,21 +24,8 @@ struct ParsedLog: Sendable {
     private static let sessionMetaMarker = Data("\"session_meta\"".utf8)
     private static let turnContextMarker = Data("\"turn_context\"".utf8)
 
-    /// Checked before copying a line out of the read buffer: Codex rollouts hold gigabytes of
-    /// conversation content, and only a few lines in each file carry usage.
-    static func isRelevant(_ line: Data, provider: Provider) -> Bool {
-        switch provider {
-        case .claude:
-            return line.range(of: claudeMarker) != nil
-        case .codex:
-            return line.range(of: codexMarker) != nil || line.range(of: sessionMetaMarker) != nil
-                || line.range(of: turnContextMarker) != nil
-        case .openCodeGo:
-            return false
-        }
-    }
-
-    /// The same check straight on the raw bytes, so a line is only copied when it carries usage.
+    /// Checked on the raw bytes before a line is copied out of the read buffer: Codex rollouts hold
+    /// gigabytes of conversation content, and only a few lines in each file carry usage.
     static func isRelevant(_ base: UnsafeRawPointer, _ count: Int, provider: Provider) -> Bool {
         switch provider {
         case .claude:
