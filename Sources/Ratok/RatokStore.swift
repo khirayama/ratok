@@ -334,8 +334,7 @@ final class UsageStore {
         liveScans = [:]
         applyOpenCodeGoLimits(to: &snapshots)
         applyOpenCodeGoLimits(to: &menuBarSnapshots)
-        mergeCodexAccountLimits()
-        mergeClaudeAccountLimits()
+        mergeAccountLimits()
         updatedAt = Date()
         bridgeInstalled = BridgeInstaller().installed
     }
@@ -385,28 +384,23 @@ final class UsageStore {
     /// Account limits come from outside the log scan, so they are kept on figures as they stream in.
     private func applyKnownLimits(to snapshots: inout [Provider: UsageSnapshot]) {
         applyOpenCodeGoLimits(to: &snapshots)
-        if let account = codexAccountLimits, var codex = snapshots[.codex] {
-            codex.limits = codex.limits?.merging(account) ?? account
-            snapshots[.codex] = codex
-        }
-        if let account = claudeAccountLimits, var claude = snapshots[.claude] {
-            claude.limits = claude.limits?.merging(account) ?? account
-            snapshots[.claude] = claude
-        }
+        Self.merge(codexAccountLimits, into: &snapshots, for: .codex)
+        Self.merge(claudeAccountLimits, into: &snapshots, for: .claude)
     }
 
-    /// Rollouts record only the pool a session used, so pools such as Luna Reserve come from the app server.
-    private func mergeCodexAccountLimits() {
-        guard let account = codexAccountLimits, var codex = snapshots[.codex] else { return }
-        codex.limits = codex.limits?.merging(account) ?? account
-        snapshots[.codex] = codex
+    /// Rollouts record only the pool a session used, so pools such as Luna Reserve come from the app
+    /// server; the status line only reports while Claude Code responds, so resets in between come
+    /// from the account. Both are merged onto the figures the log scan produced.
+    private func mergeAccountLimits() {
+        Self.merge(codexAccountLimits, into: &snapshots, for: .codex)
+        Self.merge(claudeAccountLimits, into: &snapshots, for: .claude)
     }
 
-    /// The status line only reports while Claude Code responds, so resets in between come from the account.
-    private func mergeClaudeAccountLimits() {
-        guard let account = claudeAccountLimits, var claude = snapshots[.claude] else { return }
-        claude.limits = claude.limits?.merging(account) ?? account
-        snapshots[.claude] = claude
+    private static func merge(_ limits: LimitSnapshot?, into snapshots: inout [Provider: UsageSnapshot],
+                              for provider: Provider) {
+        guard let limits, var snapshot = snapshots[provider] else { return }
+        snapshot.limits = snapshot.limits?.merging(limits) ?? limits
+        snapshots[provider] = snapshot
     }
 
     private func refreshClaudeAccount(force: Bool) {
@@ -417,7 +411,7 @@ final class UsageStore {
         Task {
             guard let limits = await ClaudeAccount.readLimits() else { return }
             claudeAccountLimits = limits
-            mergeClaudeAccountLimits()
+            mergeAccountLimits()
         }
     }
 
@@ -446,7 +440,7 @@ final class UsageStore {
             }
             if let limits = read.limits {
                 codexAccountLimits = limits
-                mergeCodexAccountLimits()
+                mergeAccountLimits()
                 resetCreditsNextFetch = min(resetCreditsNextFetch ?? .distantFuture, finished.addingTimeInterval(300))
             }
         }
@@ -509,32 +503,21 @@ final class UsageStore {
 
     func saveOpenCodeGoKey(_ key: String) throws {
         try OpenCodeGoCredentials.saveToKeychain(key)
-        openCodeGoKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        openCodeGoKeySource = .keychain
-        openCodeGoLastSnapshot = nil
-        openCodeGoStatus = .idle
-        var go = snapshots[.openCodeGo] ?? UsageSnapshot()
-        go.endpoint = .openCodeGo
-        go.limits = nil
-        go.issues = []
-        snapshots[.openCodeGo] = go
-        if var menuGo = menuBarSnapshots[.openCodeGo] {
-            menuGo.endpoint = .openCodeGo
-            menuGo.limits = nil
-            menuGo.issues = []
-            menuBarSnapshots[.openCodeGo] = menuGo
-        }
-        openCodeGoRequestedAt = nil
-        openCodeGoNextFetch = nil
-        openCodeGoGeneration += 1
-        openCodeGoRefreshing = false
+        resetOpenCodeGo(OpenCodeGoCredential(key: key.trimmingCharacters(in: .whitespacesAndNewlines),
+                                             source: .keychain))
         error = nil
         refreshOpenCodeGo(force: true)
     }
 
     func removeOpenCodeGoKey() {
         OpenCodeGoCredentials.removeFromKeychain()
-        let credential = OpenCodeGoCredentials.detect()
+        resetOpenCodeGo(OpenCodeGoCredentials.detect())
+        if openCodeGoKey != nil { refreshOpenCodeGo(force: true) }
+    }
+
+    /// Switches to a credential and clears the last answer, so the card does not show the old key's
+    /// figures while the new key is checked.
+    private func resetOpenCodeGo(_ credential: OpenCodeGoCredential?) {
         openCodeGoKey = credential?.key
         openCodeGoKeySource = credential?.source
         openCodeGoLastSnapshot = nil
@@ -554,7 +537,6 @@ final class UsageStore {
         openCodeGoNextFetch = nil
         openCodeGoGeneration += 1
         openCodeGoRefreshing = false
-        if openCodeGoKey != nil { refreshOpenCodeGo(force: true) }
     }
 
     func toggleBridge() {
