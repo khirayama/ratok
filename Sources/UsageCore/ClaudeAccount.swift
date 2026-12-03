@@ -32,28 +32,8 @@ public enum ClaudeAccount {
 
     /// Claude Code keeps its credentials in the login keychain on macOS and in a file elsewhere.
     private static func credentials() -> Data? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        if (try? process.run()) != nil {
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            if process.terminationStatus == 0, !data.isEmpty { return data }
-        }
-        return try? Data(contentsOf: UsagePaths.claude.appendingPathComponent(".credentials.json"))
-    }
-
-    static func sessionConfiguration() -> URLSessionConfiguration {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.urlCache = nil
-        configuration.httpCookieStorage = nil
-        configuration.httpShouldSetCookies = false
-        configuration.urlCredentialStorage = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return configuration
+        Keychain.read(service: "Claude Code-credentials")
+            ?? (try? Data(contentsOf: UsagePaths.claude.appendingPathComponent(".credentials.json")))
     }
 
     /// Returns nil when signed out, offline, the token has expired, or the answer is unexpected;
@@ -66,22 +46,15 @@ public enum ClaudeAccount {
     // A dedicated ephemeral session keeps account responses out of the shared disk cache and
     // prevents an authenticated request from being redirected to another URL.
     static func readLimits(token: String, timeout: TimeInterval = 20, now: Date = Date(),
-                           configuration: URLSessionConfiguration = sessionConfiguration()) async -> LimitSnapshot? {
+                           configuration: URLSessionConfiguration = AccountSession.configuration()) async -> LimitSnapshot? {
         let url = URL(string: "https://api.anthropic.com/api/oauth/usage")!
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
-        let session = URLSession(configuration: configuration, delegate: AccountSessionDelegate(), delegateQueue: nil)
+        let session = AccountSession.make(configuration: configuration)
         defer { session.invalidateAndCancel() }
         guard let (data, response) = try? await session.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return limits(fromResponse: data, now: now)
-    }
-}
-
-final class AccountSessionDelegate: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        completionHandler(nil)
     }
 }

@@ -93,7 +93,7 @@ private func permissions(_ url: URL) throws -> Int {
 }
 
 @Test func accountSessionDoesNotUseCachesCookiesOrStoredCredentials() {
-    let configuration = ClaudeAccount.sessionConfiguration()
+    let configuration = AccountSession.configuration()
     #expect(configuration.urlCache == nil)
     #expect(configuration.httpCookieStorage == nil)
     #expect(!configuration.httpShouldSetCookies)
@@ -136,7 +136,7 @@ private final class AccountProtocol: URLProtocol, @unchecked Sendable {
 }
 
 @Test func accountRequestUsesOnlyTheExpectedEndpointAndRejectsHTTPFailures() async {
-    let configuration = ClaudeAccount.sessionConfiguration()
+    let configuration = AccountSession.configuration()
     configuration.protocolClasses = [AccountProtocol.self]
     let limits = await ClaudeAccount.readLimits(token: "test-token", configuration: configuration)
     #expect(limits?.windows.first?.usedPercent == 42)

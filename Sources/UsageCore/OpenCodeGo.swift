@@ -77,35 +77,18 @@ public enum OpenCodeGoCredentials {
     }
 
     public static func keychainKey() -> String? {
-        let result = security(["find-generic-password", "-s", service, "-a", account, "-w"])
-        guard result.status == 0,
-              let key = String(data: result.data, encoding: .utf8) else { return nil }
-        return usable(key)
+        guard let data = Keychain.read(service: service, account: account) else { return nil }
+        return usable(String(data: data, encoding: .utf8))
     }
 
     public static func saveToKeychain(_ value: String) throws {
         guard let key = usable(value) else { throw OpenCodeGoKeychainError(status: 22) }
-        // The login keychain is shared with the `security` CLI, so ad-hoc app updates do not
-        // change the item's access control.
-        let result = security(["add-generic-password", "-U", "-s", service, "-a", account, "-w", key])
+        let result = Keychain.run(["add-generic-password", "-U", "-s", service, "-a", account, "-w", key])
         guard result.status == 0 else { throw OpenCodeGoKeychainError(status: result.status) }
     }
 
     public static func removeFromKeychain() {
-        _ = security(["delete-generic-password", "-s", service, "-a", account])
-    }
-
-    private static func security(_ arguments: [String]) -> (status: Int32, data: Data) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = arguments
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return (1, Data()) }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return (process.terminationStatus, data)
+        _ = Keychain.run(["delete-generic-password", "-s", service, "-a", account])
     }
 }
 
@@ -141,8 +124,7 @@ public enum OpenCodeGoAccount {
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let session = URLSession(configuration: sessionConfiguration(), delegate: AccountSessionDelegate(),
-                                 delegateQueue: nil)
+        let session = AccountSession.make()
         defer { session.invalidateAndCancel() }
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse else { return .failed }
@@ -155,15 +137,5 @@ public enum OpenCodeGoAccount {
         default:
             return .failed
         }
-    }
-
-    static func sessionConfiguration() -> URLSessionConfiguration {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.urlCache = nil
-        configuration.httpCookieStorage = nil
-        configuration.httpShouldSetCookies = false
-        configuration.urlCredentialStorage = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return configuration
     }
 }
