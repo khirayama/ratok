@@ -112,22 +112,8 @@ private struct ProviderCard: View {
     private var accent: Color { provider == .claude ? Color(red: 0.78, green: 0.43, blue: 0.29) : Color(red: 0.20, green: 0.58, blue: 0.47) }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 9) {
-                Image(nsImage: provider.markImage).renderingMode(.template)
-                    .resizable().scaledToFit().foregroundStyle(accent)
-                    .frame(width: 29, height: 29).background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(provider.name).font(.system(size: 14, weight: .semibold))
-                    Text(provider.endpointName).font(.system(size: 9)).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if let plan = snapshot?.limits?.plan { Text(plan.capitalized).font(.caption).foregroundStyle(.secondary) }
-                if liveUsage {
-                    ProgressView().controlSize(.mini)
-                        .help(localized("集計中…", "Counting…", language: language))
-                }
-                Text(periodTitle(period, language: language)).font(.system(size: 10)).foregroundStyle(.secondary)
-            }
+            ProviderHeader(provider: provider, accent: accent, period: period, language: language,
+                           counting: liveUsage, plan: snapshot?.limits?.plan)
             if let snapshot {
                 if awaitingUsage {
                     // Limits below stay visible; only the figures for the selected period are unknown.
@@ -138,17 +124,7 @@ private struct ProviderCard: View {
                                       pricingDate: APIPricing.verifiedOn(for: provider))
                 }
                 Divider()
-                HStack {
-                    Text(localized("サブスクリプション制限", "Subscription limits", language: language)).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
-                    Spacer()
-                    if let limits = snapshot.limits {
-                        HStack(spacing: 3) {
-                            Text(localized("取得", "Fetched", language: language))
-                            Text(limits.observedAt, style: .relative)
-                        }.font(.system(size: 10)).foregroundStyle(.secondary)
-                            .help(localized("取得: \(limits.observedAt.formatted())", "Fetched: \(limits.observedAt.formatted())", language: language))
-                    }
-                }
+                LimitsHeader(observedAt: snapshot.limits?.observedAt, language: language)
                 if let limits = snapshot.limits, !limits.windows.isEmpty {
                     ForEach(limits.windows) { window in LimitRow(window: window, accent: accent, language: language) }
                     if Date().timeIntervalSince(limits.observedAt) > 600 {
@@ -190,6 +166,54 @@ private struct ProviderCard: View {
         .padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.primary.opacity(0.055)))
+    }
+}
+
+/// The provider's icon, name, plan, and the period the figures cover.
+private struct ProviderHeader: View {
+    let provider: Provider
+    let accent: Color
+    let period: UsagePeriod
+    let language: AppLanguage
+    let counting: Bool
+    var plan: String?
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(nsImage: provider.markImage).renderingMode(.template)
+                .resizable().scaledToFit().foregroundStyle(accent)
+                .frame(width: 29, height: 29).background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 0) {
+                Text(provider.name).font(.system(size: 14, weight: .semibold))
+                Text(provider.endpointName).font(.system(size: 9)).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let plan { Text(plan.capitalized).font(.caption).foregroundStyle(.secondary) }
+            if counting {
+                ProgressView().controlSize(.mini)
+                    .help(localized("集計中…", "Counting…", language: language))
+            }
+            Text(periodTitle(period, language: language)).font(.system(size: 10)).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct LimitsHeader: View {
+    let observedAt: Date?
+    let language: AppLanguage
+    var body: some View {
+        HStack {
+            Text(localized("サブスクリプション制限", "Subscription limits", language: language))
+                .font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
+            Spacer()
+            if let observedAt {
+                HStack(spacing: 3) {
+                    Text(localized("取得", "Fetched", language: language))
+                    Text(observedAt, style: .relative)
+                }.font(.system(size: 10)).foregroundStyle(.secondary)
+                    .help(localized("取得: \(observedAt.formatted())", "Fetched: \(observedAt.formatted())", language: language))
+            }
+        }
     }
 }
 
@@ -254,22 +278,8 @@ private struct OpenCodeGoCard: View {
     private var snapshot: UsageSnapshot? { store.snapshots[.openCodeGo] }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 9) {
-                Image(nsImage: Provider.openCodeGo.markImage).renderingMode(.template)
-                    .resizable().scaledToFit().foregroundStyle(accent)
-                    .frame(width: 29, height: 29).background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(Provider.openCodeGo.name).font(.system(size: 14, weight: .semibold))
-                    Text(Provider.openCodeGo.endpointName).font(.system(size: 9)).foregroundStyle(.secondary)
-                }
-                Spacer()
-                if store.countingUsage {
-                    ProgressView().controlSize(.mini)
-                        .help(localized("集計中…", "Counting…", language: store.language))
-                }
-                Text(periodTitle(period, language: store.language))
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
-            }
+            ProviderHeader(provider: .openCodeGo, accent: accent, period: period,
+                           language: store.language, counting: store.countingUsage)
             if let snapshot {
                 if store.awaitingProviders.contains(.openCodeGo) {
                     PendingUsageSection(period: period, language: store.language)
@@ -286,18 +296,7 @@ private struct OpenCodeGoCard: View {
                 HStack { ProgressView().controlSize(.small); Text(localized("ローカルログを集計中…", "Reading local logs…", language: store.language)).font(.caption).foregroundStyle(.secondary) }
             }
             Divider()
-            HStack {
-                Text(localized("サブスクリプション制限", "Subscription limits", language: store.language))
-                    .font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
-                Spacer()
-                if let limits = snapshot?.limits {
-                    HStack(spacing: 3) {
-                        Text(localized("取得", "Fetched", language: store.language))
-                        Text(limits.observedAt, style: .relative)
-                    }.font(.system(size: 10)).foregroundStyle(.secondary)
-                        .help(localized("取得: \(limits.observedAt.formatted())", "Fetched: \(limits.observedAt.formatted())", language: store.language))
-                }
-            }
+            LimitsHeader(observedAt: snapshot?.limits?.observedAt, language: store.language)
             if editing {
                 OpenCodeGoKeyEditor(store: store) { editing = false }
             } else if !store.openCodeGoKeyConfigured {
@@ -314,7 +313,7 @@ private struct OpenCodeGoCard: View {
                     HStack { ProgressView().controlSize(.small); Text(localized("制限を取得中…", "Loading limits…", language: store.language)).font(.caption).foregroundStyle(.secondary) }
                 }
                 ForEach(snapshot.issues, id: \.self) { issue in
-                    Text(localizedGoIssue(issue, language: store.language)).font(.caption).foregroundStyle(.orange)
+                    Text(localizedIssue(issue, language: store.language)).font(.caption).foregroundStyle(.orange)
                 }
                 if store.openCodeGoStatus == .unauthorized {
                     Button(localized("APIキーを変更…", "Change API key…", language: store.language)) { editing = true }
@@ -395,15 +394,6 @@ func openCodeGoSourceTitle(_ source: OpenCodeGoKeySource?, language: AppLanguage
     case .claudeSettings: localized("Claude設定から検出", "Detected in Claude settings", language: language)
     case .opencodeAuth: localized("OpenCodeの認証情報から検出", "Detected in OpenCode credentials", language: language)
     case nil: localized("未設定", "Not set", language: language)
-    }
-}
-
-private func localizedGoIssue(_ issue: String, language: AppLanguage) -> String {
-    guard language == .english else { return issue }
-    return switch issue {
-    case "OpenCode GoのAPIキーが無効です。": "The OpenCode Go API key is invalid."
-    case "OpenCode Goの利用状況を取得できませんでした。": "OpenCode Go usage could not be retrieved."
-    default: issue
     }
 }
 
@@ -592,6 +582,8 @@ private func localizedIssue(_ issue: String, language: AppLanguage) -> String {
     case "一部の利用ログを読み取れませんでした。": "Some usage logs could not be read."
     case "一部のログにアクセスできません。": "Some logs could not be accessed."
     case "一部のフォルダにアクセスできません。": "Some folders could not be accessed."
+    case "OpenCode GoのAPIキーが無効です。": "The OpenCode Go API key is invalid."
+    case "OpenCode Goの利用状況を取得できませんでした。": "OpenCode Go usage could not be retrieved."
     default: issue
     }
 }
