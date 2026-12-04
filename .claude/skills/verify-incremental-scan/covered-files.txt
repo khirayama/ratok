@@ -1,0 +1,5 @@
+# path  git-blob-hash-at-last-confirmation (git hash-object). Confirmed 2026-12-04 on 0b1cf49 plus uncommitted edits.
+Sources/UsageCore/UsageScanner.swift e54c51fd8780cf6ce0998db6e4b1a9a30708b0d9
+Sources/UsageCore/LogParser.swift a425a5f424ed9961c4cb4c90ba3209e72f2b2310
+Sources/UsageCore/Models.swift 2f75c0143337598438e5d0fff872c8b5062f7012
+Tests/UsageCoreTests/IncrementalScanPropertyTests.swift cea81781cf1a1355320d5585ab4650996cd02657
