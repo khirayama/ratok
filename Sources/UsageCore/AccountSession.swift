@@ -17,6 +17,28 @@ enum AccountSession {
     static func make(configuration: URLSessionConfiguration = configuration()) -> URLSession {
         URLSession(configuration: configuration, delegate: AccountSessionDelegate(), delegateQueue: nil)
     }
+
+    /// The account endpoints answer with a few hundred bytes; anything past this is not theirs.
+    static let maximumResponseBytes = 1 << 20
+
+    /// Reads the response body, refusing one longer than `limit` instead of holding it in memory.
+    static func data(for request: URLRequest, session: URLSession,
+                     limit: Int = maximumResponseBytes) async throws -> (Data, URLResponse) {
+        let (bytes, response) = try await session.bytes(for: request)
+        guard response.expectedContentLength <= Int64(limit) else {
+            bytes.task.cancel()
+            throw URLError(.dataLengthExceedsMaximum)
+        }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < limit else {
+                bytes.task.cancel()
+                throw URLError(.dataLengthExceedsMaximum)
+            }
+            data.append(byte)
+        }
+        return (data, response)
+    }
 }
 
 final class AccountSessionDelegate: NSObject, URLSessionTaskDelegate {

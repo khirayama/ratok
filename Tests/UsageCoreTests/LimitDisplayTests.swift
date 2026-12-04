@@ -36,6 +36,23 @@ func remainingPercentageIsClamped(_ used: Double, _ expected: Double) {
     #expect(weekly.remainingPercent(at: now) == 30)
 }
 
+@Test(arguments: [(true, nil as Double?), (false, nil as Double?)])
+func expiredWindowsHaveNoMenuBarValue(remaining: Bool, expected: Double?) {
+    let now = Date()
+    let window = LimitWindow(id: "primary", title: "5時間", usedPercent: 40, resetsAt: now)
+    #expect(window.menuBarPercentage(remaining: remaining, at: now) == expected)
+    #expect(window.menuBarPercentage(remaining: remaining, at: now.addingTimeInterval(1)) == expected)
+}
+
+@Test func menuBarPercentageFollowsTheSelectedModeUntilReset() {
+    let now = Date()
+    let window = LimitWindow(id: "secondary", title: "週間", usedPercent: 40, resetsAt: now.addingTimeInterval(60))
+    #expect(window.menuBarPercentage(remaining: true, at: now) == 60)
+    #expect(window.menuBarPercentage(remaining: false, at: now) == 40)
+    let invalid = LimitWindow(id: "primary", title: "5時間", usedPercent: .nan, resetsAt: now.addingTimeInterval(60))
+    #expect(invalid.menuBarPercentage(remaining: false, at: now) == nil)
+}
+
 @Test(arguments: [Double.nan, .infinity, -.infinity])
 func invalidLimitPercentageIsUnavailable(_ used: Double) {
     let window = LimitWindow(id: "five_hour", title: "5時間", usedPercent: used, resetsAt: nil)
@@ -84,6 +101,34 @@ func invalidLimitPercentageIsUnavailable(_ used: Double) {
     #expect(OpenCodeGoCredentials.key(fromClaudeSettings: settings) == "oc_sk_settings")
 }
 
+@Test(arguments: [
+    ("https://opencode.ai/inference/go", true),
+    ("https://opencode.ai/inference/go/anthropic", true),
+    ("https://OpenCode.ai/inference/go", true),
+    ("http://opencode.ai/inference/go", false),
+    ("https://proxy.example/opencode.ai/inference/go", false),
+    ("https://opencode.ai.evil/inference/go", false),
+    ("https://opencode.ai/inference/gopher", false),
+    ("https://opencode.ai:8443/inference/go", false)
+])
+func openCodeGoBaseURLIsMatchedExactly(_ url: String, _ matches: Bool) {
+    #expect(OpenCodeGoCredentials.isOpenCodeGoBaseURL(url) == matches)
+}
+
+@Test func openCodeGoStatusCodesClassifyAsExpected() throws {
+    let now = Date()
+    let body = Data(#"{"usage":{"rolling":{"percent":10,"resetsAt":"2026-11-04T07:38:32.000Z"}}}"#.utf8)
+    guard case .available(let limits) = OpenCodeGoAccount.readResult(statusCode: 200, data: body, now: now) else {
+        Issue.record("A valid usage response must be available")
+        return
+    }
+    #expect(limits.windows.first?.usedPercent == 10)
+    #expect(OpenCodeGoAccount.readResult(statusCode: 200, data: Data("not json".utf8), now: now) == .failed)
+    #expect(OpenCodeGoAccount.readResult(statusCode: 401, data: body, now: now) == .unauthorized)
+    #expect(OpenCodeGoAccount.readResult(statusCode: 403, data: body, now: now) == .unauthorized)
+    #expect(OpenCodeGoAccount.readResult(statusCode: 500, data: body, now: now) == .failed)
+}
+
 private func snapshot(_ read: ResetCreditRead?) throws -> ResetCreditSnapshot {
     guard case .available(let snapshot) = try #require(read) else { throw CocoaError(.coderInvalidValue) }
     return snapshot
@@ -96,9 +141,13 @@ private func snapshot(_ read: ResetCreditRead?) throws -> ResetCreditSnapshot {
     #expect(credits.credits.map(\.id) == ["a", "b", "c"])
     #expect(credits.credits[0].title == "Full reset")
     #expect(credits.credits[1].title == nil)
-    // The credit that expired before `now` is no longer usable.
-    #expect(credits.remainingCount(at: now) == 2)
+    // `availableCount` is the server's count at the read, so a credit already past its expiry
+    // then is not taken off a second time.
+    #expect(credits.remainingCount(at: now) == 3)
     #expect(credits.nextExpiry(at: now) == Date(timeIntervalSince1970: 2000))
+    // A credit that expires after the read is no longer usable.
+    #expect(credits.remainingCount(at: Date(timeIntervalSince1970: 2_500)) == 2)
+    #expect(credits.remainingCount(at: Date(timeIntervalSince1970: 6_000)) == 1)
 }
 
 @Test func codexResetCreditsWithoutDetailsKeepTheCount() throws {
@@ -137,11 +186,36 @@ func codexResetCreditsClassifyOtherMessages(_ line: String, _ expected: ResetCre
     let limits = try #require(CodexAppServer.limits(fromResponse: line, id: 2, now: now))
     #expect(limits.windows.map(\.id) == ["primary", "secondary", "base_model_inference_primary"])
     #expect(limits.windows[2] == LimitWindow(id: "base_model_inference_primary", title: "Luna Reserve · 週間",
-                                             usedPercent: 6, resetsAt: Date(timeIntervalSince1970: 7000)))
+                                             usedPercent: 6, resetsAt: Date(timeIntervalSince1970: 7000), observedAt: now))
     #expect(limits.plan == "plus")
     #expect(limits.menuBarWindow?.id == "primary")
     #expect(CodexAppServer.limits(fromResponse: line, id: 3, now: now) == nil)
     #expect(CodexAppServer.limits(fromResponse: Data(#"{"id":2,"result":{"rateLimitResetCredits":null}}"#.utf8), id: 2, now: now) == nil)
+}
+
+@Test func codexAppServerKeepsMainLimitsWhenThePerIDMapOmitsThem() throws {
+    let line = Data(#"{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":13,"windowDurationMins":300}},"rateLimitsByLimitId":{"base_model_inference":{"limitId":"base_model_inference","primary":{"usedPercent":6,"windowDurationMins":10080}}}}}"#.utf8)
+    let limits = try #require(CodexAppServer.limits(fromResponse: line, id: 2, now: Date()))
+    #expect(limits.windows.map(\.id) == ["primary", "base_model_inference_primary"])
+}
+
+@Test func codexAppServerDoesNotDuplicateTheMainPoolListedUnderAnotherKey() throws {
+    let line = Data(#"{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":13,"windowDurationMins":300}},"rateLimitsByLimitId":{"main":{"limitId":"codex","primary":{"usedPercent":13,"windowDurationMins":300}}}}}"#.utf8)
+    let limits = try #require(CodexAppServer.limits(fromResponse: line, id: 2, now: Date()))
+    #expect(limits.windows.map(\.id) == ["primary"])
+}
+
+@Test func reservePoolIDsAreCanonicalAcrossLogsAndTheAppServer() throws {
+    let logLine = Data(#"{"type":"event_msg","timestamp":"2026-10-02T03:00:00Z","payload":{"type":"token_count","additional_rate_limits":[{"limit_name":"gpt-reserve","rate_limit":{"primary":{"used_percent":6,"window_duration_mins":10080,"resets_at":7000}}}]}}"#.utf8)
+    var parsed = ParsedLog(sessionID: "session")
+    parsed.consume(logLine, provider: .codex)
+    let log = try #require(parsed.limits)
+    #expect(log.windows.map(\.id) == ["base_model_inference_primary"])
+    #expect(log.windows.first?.title == "Luna Reserve · 週間")
+    let appLine = Data(#"{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":13,"windowDurationMins":300}},"rateLimitsByLimitId":{"base_model_inference":{"limitId":"base_model_inference","limitName":"gpt-reserve","primary":{"usedPercent":6,"windowDurationMins":10080,"resetsAt":7000}}}}}"#.utf8)
+    let app = try #require(CodexAppServer.limits(fromResponse: appLine, id: 2, now: Date()))
+    let merged = log.merging(app)
+    #expect(merged.windows.filter { $0.title == "Luna Reserve · 週間" }.count == 1)
 }
 
 @Test func mergedLimitsPreferTheNewerSourceAndKeepOtherPools() {
@@ -195,6 +269,17 @@ func codexResetCreditsClassifyOtherMessages(_ line: String, _ expected: ResetCre
     #expect(token(#"{"mcpOAuth":{}}"#) == nil)
 }
 
+@Test func claudeAccessTokenFallsBackToTheFileWhenTheKeychainItemIsUnusable() {
+    let now = Date(timeIntervalSince1970: 1_000)
+    let expired = Data(#"{"claudeAiOauth":{"accessToken":"old","expiresAt":1}}"#.utf8)
+    let valid = Data(#"{"claudeAiOauth":{"accessToken":"new","expiresAt":2000000}}"#.utf8)
+    #expect(ClaudeAccount.accessToken(keychainData: expired, fileData: valid, now: now) == "new")
+    #expect(ClaudeAccount.accessToken(keychainData: valid, fileData: expired, now: now) == "new")
+    #expect(ClaudeAccount.accessToken(keychainData: nil, fileData: valid, now: now) == "new")
+    #expect(ClaudeAccount.accessToken(keychainData: expired, fileData: nil, now: now) == nil)
+    #expect(ClaudeAccount.accessToken(keychainData: nil, fileData: nil, now: now) == nil)
+}
+
 @Test func menuBarShowsSelectedWindowsInOrder() {
     let short = LimitWindow(id: "primary", title: "5時間", usedPercent: 10, resetsAt: nil)
     let weekly = LimitWindow(id: "secondary", title: "週間", usedPercent: 20, resetsAt: nil)
@@ -224,4 +309,48 @@ func codexResetCreditsClassifyOtherMessages(_ line: String, _ expected: ResetCre
 @Test func additionalPoolsAreNotMenuBarWindows() {
     let pool = LimitWindow(id: "luna_primary", title: "Luna Reserve · 5時間", usedPercent: 50, resetsAt: nil)
     #expect(LimitWindowKind.allCases.allSatisfy { !$0.matches(pool) })
+}
+
+@Test func codexAppServerAddsAMainPoolWithoutALimitID() throws {
+    let now = Date(timeIntervalSince1970: 1_000)
+    // The per-ID map lists only Luna Reserve; the main pool has no `limitId` and is Codex's own.
+    let line = Data(#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":13,"windowDurationMins":300}},"rateLimitsByLimitId":{"base_model_inference":{"limitId":"base_model_inference","primary":{"usedPercent":6,"windowDurationMins":10080}}}}}"#.utf8)
+    let limits = try #require(CodexAppServer.limits(fromResponse: line, id: 2, now: now))
+    #expect(limits.windows.map(\.id) == ["primary", "base_model_inference_primary"])
+    // The same pool listed in the map under another key is not added twice.
+    let duplicate = Data(#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":13,"windowDurationMins":300}},"rateLimitsByLimitId":{"main":{"primary":{"usedPercent":13,"windowDurationMins":300}}}}}"#.utf8)
+    let single = try #require(CodexAppServer.limits(fromResponse: duplicate, id: 2, now: now))
+    #expect(single.windows.count == 1)
+}
+
+@Test func mergingLimitsKeepsTheLatestReadOfEachWindow() {
+    let base = Date(timeIntervalSince1970: 10_000)
+    // The status line read the 5-hour window just now but still carries a weekly figure from earlier.
+    let bridge = LimitSnapshot(windows: [
+        LimitWindow(id: "five_hour", title: "5時間", usedPercent: 40, resetsAt: nil, observedAt: base),
+        LimitWindow(id: "seven_day", title: "週間", usedPercent: 10, resetsAt: nil, observedAt: base.addingTimeInterval(-600)),
+    ], observedAt: base)
+    let account = LimitSnapshot(windows: [
+        LimitWindow(id: "five_hour", title: "5時間", usedPercent: 30, resetsAt: nil, observedAt: base.addingTimeInterval(-60)),
+        LimitWindow(id: "seven_day", title: "週間", usedPercent: 12, resetsAt: nil, observedAt: base.addingTimeInterval(-60)),
+    ], observedAt: base.addingTimeInterval(-60))
+    for merged in [bridge.merging(account), account.merging(bridge)] {
+        #expect(merged.windows.map(\.usedPercent) == [40, 12])
+        #expect(merged.observedAt == base)
+    }
+    // A window from a file without per-window times takes its snapshot's time.
+    let legacy = LimitSnapshot(windows: [LimitWindow(id: "seven_day", title: "週間", usedPercent: 50, resetsAt: nil)],
+                               observedAt: base.addingTimeInterval(60))
+    #expect(bridge.merging(legacy).windows.first { $0.id == "seven_day" }?.observedAt == base.addingTimeInterval(60))
+}
+
+@Test func everyLimitSourceRecordsWhenEachWindowWasRead() throws {
+    let now = Date(timeIntervalSince1970: 5_000)
+    let claude = try #require(ClaudeAccount.limits(fromResponse: Data(#"{"five_hour":{"utilization":10},"extra_usage":{"is_enabled":true,"utilization":3}}"#.utf8), now: now))
+    let go = try #require(OpenCodeGoAccount.limits(fromResponse: Data(#"{"usage":{"rolling":{"percent":1},"monthly":{"percent":2}}}"#.utf8), now: now))
+    let codex = try #require(CodexAppServer.limits(fromResponse: Data(#"{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":13}}}}"#.utf8), id: 2, now: now))
+    for limits in [claude, go, codex] {
+        #expect(!limits.windows.isEmpty)
+        #expect(limits.windows.allSatisfy { $0.observedAt == now })
+    }
 }

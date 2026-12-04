@@ -50,7 +50,7 @@ private func permissions(_ url: URL) throws -> Int {
     try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true,
                                             attributes: [.posixPermissions: 0o755])
 
-    try BridgeInstaller(settingsURL: settings, directory: support).install(executable: helper)
+    try BridgeInstaller(settingsURL: settings, directory: support, home: directory).install(executable: helper)
     try ClaudeBridge.capture(Data(#"{"rate_limits":{"five_hour":{"used_percentage":20}}}"#.utf8), directory: support)
 
     #expect(try permissions(support) == 0o700)
@@ -142,4 +142,184 @@ private final class AccountProtocol: URLProtocol, @unchecked Sendable {
     #expect(limits?.windows.first?.usedPercent == 42)
     let failed = await ClaudeAccount.readLimits(token: "invalid-token", configuration: configuration)
     #expect(failed == nil)
+}
+
+private final class OpenCodeProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        // Every request is intercepted; these tests never access the keychain or network.
+        let valid = request.url?.absoluteString == "https://opencode.ai/inference/go/v1/usage"
+            && request.value(forHTTPHeaderField: "Authorization") == "Bearer oc_sk_test"
+            && request.value(forHTTPHeaderField: "Accept") == "application/json"
+        let response = HTTPURLResponse(url: request.url!, statusCode: valid ? 200 : 401,
+                                       httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"usage":{"rolling":{"percent":28,"resetsAt":"2026-11-04T07:38:32.000Z"}}}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+@Test func openCodeRequestUsesOnlyTheExpectedEndpointAndHeaders() async {
+    let configuration = AccountSession.configuration()
+    configuration.protocolClasses = [OpenCodeProtocol.self]
+    let now = Date()
+    let result = await OpenCodeGoAccount.readLimits(key: "oc_sk_test", timeout: 20, now: now,
+                                                    configuration: configuration)
+    guard case .available(let limits) = result else {
+        Issue.record("The request must reach the OpenCode usage endpoint")
+        return
+    }
+    #expect(limits.windows.first?.usedPercent == 28)
+    let rejected = await OpenCodeGoAccount.readLimits(key: "wrong", timeout: 20, now: now,
+                                                      configuration: configuration)
+    #expect(rejected == .unauthorized)
+}
+
+@Test func keychainAddStoresThePasswordWithoutUsingArguments() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ratok-keychain-\(UUID())")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let keychain = directory.appendingPathComponent("test.keychain-db").path
+    defer {
+        _ = Keychain.run(["delete-keychain", keychain])
+        try? FileManager.default.removeItem(at: directory)
+    }
+    #expect(Keychain.run(["create-keychain", "-p", "testpass", keychain]).status == 0)
+    _ = Keychain.run(["unlock-keychain", "-p", "testpass", keychain])
+    let key = "oc_sk_test_!@#"
+    #expect(Keychain.add(service: "dev.ratok.test", account: "api-key", password: key,
+                         keychain: keychain) == 0)
+    let read = Keychain.run(["find-generic-password", "-s", "dev.ratok.test", "-a", "api-key",
+                             "-w", keychain])
+    #expect(read.status == 0)
+    #expect(String(decoding: read.data, as: UTF8.self).trimmingCharacters(in: .newlines) == key)
+}
+
+private final class OversizedProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        // A valid answer followed by more than the limit, sent without a length up front.
+        client?.urlProtocol(self, didLoad: Data(#"{"five_hour":{"utilization":42}}"#.utf8))
+        for _ in 0..<5 { client?.urlProtocol(self, didLoad: Data(repeating: 32, count: 256 * 1024)) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+@Test func accountResponsesLargerThanTheLimitAreRefused() async {
+    let configuration = AccountSession.configuration()
+    configuration.protocolClasses = [OversizedProtocol.self]
+    #expect(await ClaudeAccount.readLimits(token: "test-token", configuration: configuration) == nil)
+    #expect(await OpenCodeGoAccount.readLimits(key: "oc_sk_test", timeout: 20, now: Date(),
+                                               configuration: configuration) == .failed)
+}
+
+private func bridgeScratch() throws -> URL {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ratok-bridge-\(UUID())")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    return directory
+}
+
+@Test func symlinkedSettingsAreUpdatedThroughTheLink() throws {
+    let directory = try bridgeScratch()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let dotfiles = directory.appendingPathComponent("dotfiles")
+    try FileManager.default.createDirectory(at: dotfiles, withIntermediateDirectories: true)
+    let target = dotfiles.appendingPathComponent("claude-settings.json")
+    try Data(#"{"theme":"dark"}"#.utf8).write(to: target)
+    let settings = directory.appendingPathComponent("settings.json")
+    try FileManager.default.createSymbolicLink(at: settings, withDestinationURL: target)
+    let helper = directory.appendingPathComponent("helper")
+    try Data("#!/bin/sh\n".utf8).write(to: helper)
+    let installer = BridgeInstaller(settingsURL: settings, directory: directory.appendingPathComponent("support"), home: directory)
+    try installer.install(executable: helper)
+    #expect(installer.installed)
+    // The link stays a link, and the file it points to holds the change.
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: settings.path) == target.path)
+    let written = try JSONSerialization.jsonObject(with: Data(contentsOf: target)) as? [String: Any]
+    #expect(written?["theme"] as? String == "dark")
+    #expect(written?["statusLine"] != nil)
+    try installer.uninstall()
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: settings.path) == target.path)
+    let restored = try JSONSerialization.jsonObject(with: Data(contentsOf: target)) as? [String: Any]
+    #expect(restored?["statusLine"] == nil)
+}
+
+@Test func aSettingsLinkToSomethingOtherThanAFileIsRefused() throws {
+    let directory = try bridgeScratch()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let settings = directory.appendingPathComponent("settings.json")
+    try FileManager.default.createSymbolicLink(at: settings, withDestinationURL: directory.appendingPathComponent("missing.json"))
+    let helper = directory.appendingPathComponent("helper")
+    try Data("#!/bin/sh\n".utf8).write(to: helper)
+    let installer = BridgeInstaller(settingsURL: settings, directory: directory.appendingPathComponent("support"), home: directory)
+    #expect(throws: BridgeInstallerError.settingsLinkUnusable(path: settings.path)) { try installer.install(executable: helper) }
+    // The dangling link is left as it was.
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: settings.path) == directory.appendingPathComponent("missing.json").path)
+}
+
+@Test func theSupportFolderMustBeAPrivateFolderInsideHome() throws {
+    let directory = try bridgeScratch()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let home = directory.appendingPathComponent("home")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    let settings = home.appendingPathComponent("settings.json")
+    let helper = directory.appendingPathComponent("helper")
+    try Data("#!/bin/sh\n".utf8).write(to: helper)
+    func install(_ support: URL) throws {
+        try BridgeInstaller(settingsURL: settings, directory: support, home: home).install(executable: helper)
+    }
+    let outside = directory.appendingPathComponent("outside")
+    #expect(throws: BridgeInstallerError.unsafeSupportDirectory(path: outside.path)) { try install(outside) }
+    // A folder others can write to could have the helper swapped underneath it.
+    let shared = home.appendingPathComponent("shared")
+    try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: true)
+    try FileManager.default.setAttributes([.posixPermissions: 0o777], ofItemAtPath: shared.path)
+    let inShared = shared.appendingPathComponent("Ratok")
+    #expect(throws: BridgeInstallerError.unsafeSupportDirectory(path: inShared.path)) { try install(inShared) }
+    // A link inside home could point anywhere.
+    let elsewhere = directory.appendingPathComponent("elsewhere")
+    try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+    let link = home.appendingPathComponent("link")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: elsewhere)
+    let throughLink = link.appendingPathComponent("Ratok")
+    #expect(throws: BridgeInstallerError.unsafeSupportDirectory(path: throughLink.path)) { try install(throughLink) }
+    let synced = home.appendingPathComponent("Library/Mobile Documents/Ratok")
+    #expect(throws: BridgeInstallerError.unsafeSupportDirectory(path: synced.path)) { try install(synced) }
+    // A refused connection leaves the settings alone.
+    #expect(!FileManager.default.fileExists(atPath: settings.path))
+    // A private folder inside home is accepted.
+    try install(home.appendingPathComponent("Library/Application Support/Ratok"))
+}
+
+@Test func disconnectingRemovesEveryFileTheConnectionCreated() throws {
+    let directory = try bridgeScratch()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let settings = directory.appendingPathComponent("settings.json")
+    let support = directory.appendingPathComponent("support")
+    let helper = directory.appendingPathComponent("helper")
+    try Data("#!/bin/sh\n".utf8).write(to: helper)
+    try Data(#"{"statusLine":{"type":"command","command":"echo mine"}}"#.utf8).write(to: settings)
+    let installer = BridgeInstaller(settingsURL: settings, directory: support, home: directory)
+    try installer.install(executable: helper)
+    try ClaudeBridge.capture(Data(#"{"rate_limits":{"five_hour":{"used_percentage":20}}}"#.utf8), directory: support)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: support.path).sorted()
+        == ["RatokCLI", "claude-limits.json", "claude-statusline.sh", "previous-statusline.json"])
+    try installer.uninstall()
+    #expect(try FileManager.default.contentsOfDirectory(atPath: support.path).isEmpty)
+    let restored = try JSONSerialization.jsonObject(with: Data(contentsOf: settings)) as? [String: Any]
+    #expect((restored?["statusLine"] as? [String: Any])?["command"] as? String == "echo mine")
+}
+
+@Test func bothBinariesReadTheSameCommandLineModes() {
+    #expect(RatokCommandLine.mode(for: ["RatokCLI", "--capture-claude", "--support-directory", "/tmp/x"])
+        == .captureClaude(directory: URL(fileURLWithPath: "/tmp/x")))
+    #expect(RatokCommandLine.mode(for: ["Ratok", "--capture-claude"]) == .captureClaude(directory: UsagePaths.support))
+    #expect(RatokCommandLine.mode(for: ["Ratok", "--diagnose"]) == .diagnose)
+    #expect(RatokCommandLine.mode(for: ["Ratok", "--preview"]) == nil)
+    #expect(RatokCommandLine.captureClaude(Data("not json".utf8), directory: FileManager.default.temporaryDirectory) == 1)
 }

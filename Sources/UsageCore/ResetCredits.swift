@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// A banked Codex rate-limit reset that has not been redeemed yet.
@@ -18,9 +19,11 @@ public struct ResetCreditSnapshot: Sendable, Equatable {
     public init(availableCount: Int, credits: [ResetCredit], observedAt: Date) {
         self.availableCount = availableCount; self.credits = credits; self.observedAt = observedAt
     }
-    /// Credits already past their expiry are not counted; credits without details are trusted as reported.
+    /// `availableCount` is the server's count when it was read, so it already leaves out credits that
+    /// had expired by then. Only credits that expired since that read are taken off; credits without
+    /// details are trusted as reported.
     public func remainingCount(at now: Date) -> Int {
-        max(0, availableCount - credits.count { $0.expiresAt.map { $0 <= now } ?? false })
+        max(0, availableCount - credits.count { $0.expiresAt.map { $0 > observedAt && $0 <= now } ?? false })
     }
     public func nextExpiry(at now: Date) -> Date? {
         credits.compactMap(\.expiresAt).filter { $0 > now }.min()
@@ -59,7 +62,16 @@ public enum CodexAppServer {
               let result = object["result"] as? [String: Any] else { return nil }
         let main = result["rateLimits"] as? [String: Any]
         var buckets = (result["rateLimitsByLimitId"] as? [String: Any] ?? [:]).compactMapValues { $0 as? [String: Any] }
-        if buckets.isEmpty, let main { buckets = [main["limitId"] as? String ?? "codex": main] }
+        // The main pool is also reported separately; keep it when the per-ID map leaves it out,
+        // but never add a second copy of a pool the map already lists under another key. Without
+        // a `limitId` the main pool is Codex's own pool, unless the map lists that same pool.
+        if let main {
+            let id = main["limitId"] as? String ?? "codex"
+            let listed = buckets[id] != nil
+                || buckets.values.contains { $0["limitId"] as? String == id }
+                || (main["limitId"] == nil && buckets.values.contains { NSDictionary(dictionary: $0).isEqual(to: main) })
+            if !listed { buckets[id] = main }
+        }
         // JSON objects are unordered: show the main Codex pool first, then the others by name.
         let ids = buckets.keys.sorted { ($0 == "codex" ? "" : $0) < ($1 == "codex" ? "" : $1) }
         let windows = ids.flatMap { key -> [LimitWindow] in
@@ -87,6 +99,9 @@ public enum CodexAppServer {
         return .available(ResetCreditSnapshot(availableCount: max(0, count), credits: credits, observedAt: now))
     }
 
+    /// A broken app server must not grow this buffer without bound.
+    private static let maximumResponseBytes = 16 << 20
+
     /// Blocks until Codex answers or `timeout` passes.
     public static func readAccount(timeout: TimeInterval = 20, now: Date = Date()) -> CodexAccountRead {
         let process = Process()
@@ -102,8 +117,13 @@ public enum CodexAppServer {
             try? input.fileHandleForWriting.close()
             if process.isRunning { process.terminate() }
         }
+        let pid = process.processIdentifier
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
             if process.isRunning { process.terminate() }
+            // `terminate` is SIGTERM; a child that ignores it must not hold the read forever.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+                if process.isRunning { kill(pid, SIGKILL) }
+            }
         }
         let requests = [
             #"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"ratok","title":"Ratok","version":"1"}}}"#,
@@ -116,6 +136,7 @@ public enum CodexAppServer {
             let chunk = output.fileHandleForReading.availableData
             if chunk.isEmpty { return CodexAccountRead(resetCredits: .failed) }
             pending.append(chunk)
+            if pending.count > Self.maximumResponseBytes { return CodexAccountRead(resetCredits: .failed) }
             while let newline = pending.firstIndex(of: 10) {
                 let line = Data(pending[..<newline])
                 pending.removeSubrange(...newline)

@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import UsageCore
 
 // Official current text-model inventories, checked on 2026-11-21.
 @Test(arguments: [
@@ -77,7 +78,6 @@ func officialClaudeCloudIDsUseTheSameAPIEquivalent(model: String, canonical: Str
     #expect(moderation.pricedTokens == tokens.total)
     #expect(!moderation.isPartial)
 }
-@testable import UsageCore
 
 @Test func claudePricesEachCacheCategoryWithoutCountingItAsOrdinaryInput() {
     let tokens = TokenUsage(input: 4_000_000, output: 1_000_000, cacheRead: 1_000_000,
@@ -270,6 +270,13 @@ func datedModelIDsUseTheirModelRate(model: String, expected: Double) {
 func openCodeGoCatalogIncludesLatestModels(model: String, expectedUSD: Double) {
     let estimate = APIPricing.estimate(model: model, tokens: TokenUsage(input: 1_000_000), endpoint: .openCodeGo)
     #expect(estimate.amountUSD == expectedUSD)
+    #expect(!estimate.isPartial)
+}
+
+@Test(arguments: ["deepseek-v4.1-flash-2026-09-01", "deepseek-v4.1-flash-20260901"])
+func openCodeGoDatedModelIDsUseTheBaseRate(model: String) {
+    let estimate = APIPricing.estimate(model: model, tokens: TokenUsage(input: 1_000_000), endpoint: .openCodeGo)
+    #expect(estimate.amountUSD == 0.15)
     #expect(!estimate.isPartial)
 }
 

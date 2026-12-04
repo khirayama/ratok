@@ -10,11 +10,12 @@ public enum ClaudeAccount {
             guard let value = object[key] as? [String: Any],
                   let percent = (value["utilization"] as? NSNumber)?.doubleValue, percent.isFinite else { return nil }
             return LimitWindow(id: key, title: title, usedPercent: max(0, percent),
-                               resetsAt: (value["resets_at"] as? String).flatMap(ParsedLog.date))
+                               resetsAt: (value["resets_at"] as? String).flatMap(ParsedLog.date), observedAt: now)
         }
         if let extra = object["extra_usage"] as? [String: Any], extra["is_enabled"] as? Bool == true,
            let percent = (extra["utilization"] as? NSNumber)?.doubleValue, percent.isFinite {
-            windows.append(LimitWindow(id: "spend_limit", title: "追加利用", usedPercent: max(0, percent), resetsAt: nil))
+            windows.append(LimitWindow(id: "spend_limit", title: "追加利用", usedPercent: max(0, percent), resetsAt: nil,
+                                       observedAt: now))
         }
         guard !windows.isEmpty else { return nil }
         return LimitSnapshot(windows: windows, observedAt: now)
@@ -30,16 +31,28 @@ public enum ClaudeAccount {
         return token
     }
 
+    /// Picks the first usable token. An expired or malformed keychain item must not hide a
+    /// valid credentials file left by a Claude Code update.
+    static func accessToken(keychainData: Data?, fileData: Data?, now: Date) -> String? {
+        for data in [keychainData, fileData].compactMap({ $0 }) {
+            if let token = accessToken(fromCredentials: data, now: now) { return token }
+        }
+        return nil
+    }
+
     /// Claude Code keeps its credentials in the login keychain on macOS and in a file elsewhere.
-    private static func credentials() -> Data? {
-        Keychain.read(service: "Claude Code-credentials")
-            ?? (try? Data(contentsOf: UsagePaths.claude.appendingPathComponent(".credentials.json")))
+    private static func credentialData() -> (keychain: Data?, file: Data?) {
+        (Keychain.read(service: "Claude Code-credentials"),
+         try? Data(contentsOf: UsagePaths.claude.appendingPathComponent(".credentials.json")))
     }
 
     /// Returns nil when signed out, offline, the token has expired, or the answer is unexpected;
     /// the last known value stays valid. The token is sent only to Anthropic and never stored.
     public static func readLimits(timeout: TimeInterval = 20, now: Date = Date()) async -> LimitSnapshot? {
-        guard let token = credentials().flatMap({ accessToken(fromCredentials: $0, now: now) }) else { return nil }
+        let credentials = credentialData()
+        guard let token = accessToken(keychainData: credentials.keychain, fileData: credentials.file, now: now) else {
+            return nil
+        }
         return await readLimits(token: token, timeout: timeout, now: now)
     }
 
@@ -53,7 +66,7 @@ public enum ClaudeAccount {
         request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
         let session = AccountSession.make(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        guard let (data, response) = try? await session.data(for: request),
+        guard let (data, response) = try? await AccountSession.data(for: request, session: session),
               (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
         return limits(fromResponse: data, now: now)
     }

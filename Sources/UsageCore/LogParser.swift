@@ -1,11 +1,34 @@
 import Foundation
 
-struct UsageEvent: Sendable {
+struct UsageEvent: Sendable, Equatable {
     var id: String
     var date: Date
     var tokens: TokenUsage
     var group: UsageGroup = .init()
     var endpoint: Provider
+
+    /// A record that names a real model classifies its endpoint more reliably than one that does not.
+    var namesModel: Bool { group.model.map { $0 != "<synthetic>" } ?? false }
+
+    /// Two records of one message, such as streaming repeats or a copy in a resumed session. The
+    /// record with the larger usage is kept whole, so the token fields stay a combination some record
+    /// actually reported; only what it lacks is filled in from the other one. On a tie the receiver wins.
+    func combined(with other: UsageEvent) -> UsageEvent {
+        let useOther = other.tokens.total > tokens.total
+        var result = useOther ? other : self
+        let rest = useOther ? self : other
+        result.date = min(date, other.date)
+        result.group.model = result.group.model ?? rest.group.model
+        result.group.effort = result.group.effort ?? rest.group.effort
+        result.group.tool = result.group.tool ?? rest.group.tool
+        // A streaming repeat often omits the model; the endpoint stays with the record that named one.
+        if !(useOther ? other : self).namesModel, rest.namesModel { result.endpoint = rest.endpoint }
+        // A record without the cache breakdown may describe the same cache write as one with it.
+        if result.tokens.cacheWrite1h == 0, rest.tokens.cacheWrite == result.tokens.cacheWrite {
+            result.tokens.cacheWrite1h = min(result.tokens.cacheWrite, rest.tokens.cacheWrite1h)
+        }
+        return result
+    }
 }
 
 struct ParsedLog: Sendable {
@@ -16,8 +39,26 @@ struct ParsedLog: Sendable {
     var limits: LimitSnapshot?
     var sessionID: String
     var malformedLines = 0
+    /// Bumped whenever `events` gains or changes a record, so callers can tell a file whose usage changed.
+    var revision = 0
+    /// Events before this date were dropped to bound memory; the file must be read again to see them.
+    var prunedBefore = Date.distantPast
+    /// Hashes of the Claude message keys dropped by `prune`. A later record of the same message
+    /// would merge into a date before `prunedBefore`, so it is dropped as well, as a full read would.
+    private var prunedKeys: Set<Int> = []
 
     init(sessionID: String) { self.sessionID = sessionID }
+
+    /// Drops events dated before `horizon`. Usage of any period starting at or after `horizon`
+    /// is unchanged; a period starting earlier needs a fresh read of the file.
+    mutating func prune(before horizon: Date) {
+        guard horizon > prunedBefore else { return }
+        prunedBefore = horizon
+        for (key, event) in events where event.date < horizon {
+            events.removeValue(forKey: key)
+            if event.group.tool == .claudeCode { prunedKeys.insert(key.hashValue) }
+        }
+    }
 
     private static let claudeMarker = Data("\"usage\"".utf8)
     private static let codexMarker = Data("\"token_count\"".utf8)
@@ -82,7 +123,7 @@ struct ParsedLog: Sendable {
                                     cacheWrite1h: min(write, Self.integer(creation, "ephemeral_1h_input_tokens")))
             let messageID = message["id"] as? String
             guard let id = messageID ?? object["uuid"] as? String else { return }
-            // Streaming records repeat a message ID; retain the latest usage, don't add it twice.
+            // Streaming records repeat a message ID; keep one record per message, don't add it twice.
             let key = "\(id):\(object["requestId"] as? String ?? "")"
             let model = Self.metadata(message, "model")
             let endpoint: Provider = messageID.map { Self.isOpenCodeGoMessage($0, model: model) } == true
@@ -90,18 +131,11 @@ struct ParsedLog: Sendable {
             let group = UsageGroup(model: model,
                                    effort: Self.metadata(object, "perTurnEffort") ?? Self.metadata(object, "effort"),
                                    tool: .claudeCode)
-            if let old = events[key] {
-                events[key] = UsageEvent(id: key, date: min(old.date, date), tokens: TokenUsage(
-                    input: max(old.tokens.input, tokens.input), output: max(old.tokens.output, tokens.output),
-                    cacheRead: max(old.tokens.cacheRead, tokens.cacheRead), cacheWrite: max(old.tokens.cacheWrite, tokens.cacheWrite),
-                    cacheWrite1h: max(old.tokens.cacheWrite1h, tokens.cacheWrite1h)),
-                    group: UsageGroup(model: group.model ?? old.group.model,
-                                      effort: group.effort ?? old.group.effort,
-                                      tool: group.tool ?? old.group.tool),
-                    endpoint: endpoint)
-            } else {
-                events[key] = UsageEvent(id: key, date: date, tokens: tokens, group: group, endpoint: endpoint)
-            }
+            // A record of a message already dropped by `prune` belongs to a date before the horizon.
+            guard !prunedKeys.contains(key.hashValue) else { return }
+            let event = UsageEvent(id: key, date: date, tokens: tokens, group: group, endpoint: endpoint)
+            events[key] = events[key].map { $0.combined(with: event) } ?? event
+            revision += 1
         case .codex:
             guard object["type"] as? String == "event_msg", let payload = object["payload"] as? [String: Any],
                   payload["type"] as? String == "token_count" else { return }
@@ -124,6 +158,7 @@ struct ParsedLog: Sendable {
             let key = "\(sessionID):\(timestamp):\(next.input):\(next.output)"
             let endpoint: Provider = codexProvider == "opencode-go" ? .openCodeGo : .codex
             events[key] = UsageEvent(id: key, date: date, tokens: delta, group: codexGroup, endpoint: endpoint)
+            revision += 1
         }
     }
 
@@ -183,6 +218,16 @@ struct ParsedLog: Sendable {
             displayName = id.replacingOccurrences(of: "_", with: " ").capitalized
         }
 
+        // Reserve-pool aliases are the same quota as `base_model_inference`, so log and
+        // app-server snapshots must share one id or merging would show the pool twice.
+        let canonicalID: String
+        switch id {
+        case "gpt-reserve", "gpt_reserve", "luna_reserve", "base_model_inference":
+            canonicalID = "base_model_inference"
+        default:
+            canonicalID = id
+        }
+
         return [("primary", "5時間"), ("secondary", "週間")].compactMap { key, fallbackTitle in
             let camelKey = key == "primary" ? "primaryWindow" : "secondaryWindow"
             let window = bucket[key] as? [String: Any]
@@ -199,9 +244,10 @@ struct ParsedLog: Sendable {
             let reset = (window["resets_at"] as? NSNumber)?.doubleValue
                 ?? (window["resetsAt"] as? NSNumber)?.doubleValue
                 ?? (window["resets_in_seconds"] as? NSNumber).map { observedAt.addingTimeInterval($0.doubleValue).timeIntervalSince1970 }
-            return LimitWindow(id: id == "codex" ? key : "\(id)_\(key)", title: title,
+            return LimitWindow(id: id == "codex" ? key : "\(canonicalID)_\(key)", title: title,
                                usedPercent: percent,
-                               resetsAt: reset.map(Date.init(timeIntervalSince1970:)))
+                               resetsAt: reset.map(Date.init(timeIntervalSince1970:)),
+                               observedAt: observedAt)
         }
     }
 
@@ -211,10 +257,15 @@ struct ParsedLog: Sendable {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
+    // Format styles are values, so two shared instances avoid rebuilding a parser for every
+    // timestamp line while staying free of the mutable state of DateFormatter.
+    private static let fractionalDateStyle: Date.ISO8601FormatStyle = .iso8601
+        .year().month().day().dateSeparator(.dash)
+        .time(includingFractionalSeconds: true).timeZone(separator: .colon)
+    private static let plainDateStyle: Date.ISO8601FormatStyle = .iso8601
+
     static func date(_ value: String) -> Date? {
-        // Date.ISO8601FormatStyle accepts fractional seconds without shared mutable formatters.
-        (try? Date(value, strategy: .iso8601.year().month().day().dateSeparator(.dash)
-            .time(includingFractionalSeconds: true).timeZone(separator: .colon)))
-        ?? (try? Date(value, strategy: .iso8601))
+        (try? Date(value, strategy: fractionalDateStyle))
+        ?? (try? Date(value, strategy: plainDateStyle))
     }
 }

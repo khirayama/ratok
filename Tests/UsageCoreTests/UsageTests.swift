@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import UsageCore
@@ -77,7 +78,7 @@ private actor ProgressRecorder {
     snapshot.limits = limits
     snapshot.lastActivity = Date(timeIntervalSince1970: 2_000)
     snapshot.files = 3
-    snapshot.issues = ["issue"]
+    snapshot.issues = [.unreadableLogs]
     let kept = snapshot.keepingLimits()
     #expect(kept.tokens == TokenUsage())
     #expect(kept.usageByGroup.isEmpty)
@@ -85,7 +86,7 @@ private actor ProgressRecorder {
     #expect(kept.lastActivity == nil)
     #expect(kept.endpoint == .claude)
     #expect(kept.limits == limits)
-    #expect(kept.issues == ["issue"])
+    #expect(kept.issues == [.unreadableLogs])
 }
 
 @Test func codexCumulativeCountsDoNotDoubleCountRepeatedEvents() throws {
@@ -191,6 +192,32 @@ private actor ProgressRecorder {
     #expect(parsed.events["fallback:request-fallback"]?.group == UsageGroup(model: "model-b", effort: "medium", tool: .claudeCode))
 }
 
+@Test func streamingRepeatWithoutAModelKeepsTheEndpoint() throws {
+    var parsed = ParsedLog(sessionID: "session")
+    parsed.consume(try claude("msg_011Cg4js8MQnDKjXKXjs6pkP", output: 5, model: "deepseek-v4.1-flash"), provider: .claude)
+    parsed.consume(try claude("msg_011Cg4js8MQnDKjXKXjs6pkP", output: 30), provider: .claude)
+    let event = try #require(parsed.events.values.first)
+    #expect(parsed.events.count == 1)
+    #expect(event.endpoint == .openCodeGo)
+    #expect(event.tokens.output == 30)
+    #expect(event.group.model == "deepseek-v4.1-flash")
+}
+
+@Test func duplicateAcrossFilesKeepsTheEndpointNamedByAModel() async throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let first = try claude("msg_011Cg4js8MQnDKjXKXjs6pkP", output: 5, model: "deepseek-v4.1-flash")
+    let final = try claude("msg_011Cg4js8MQnDKjXKXjs6pkP", output: 30)
+    try (first + Data([10])).write(to: directory.appendingPathComponent("first.jsonl"))
+    try (final + Data([10])).write(to: directory.appendingPathComponent("final.jsonl"))
+    let snapshots = await UsageScanner().scanByEndpoint(
+        provider: .claude, root: directory,
+        start: try #require(ParsedLog.date("2026-10-02T00:00:00Z")),
+        now: try #require(ParsedLog.date("2026-10-03T00:00:00Z")))
+    #expect(snapshots[.openCodeGo]?.tokens.output == 30)
+    #expect((snapshots[.claude]?.tokens.total ?? 0) == 0)
+}
+
 @Test func groupedTotalsSharePeriodAndDeduplicationAndSumToOverallUsage() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -276,6 +303,33 @@ private actor ProgressRecorder {
     #expect(merged.windows.first?.usedPercent == 23.5)
 }
 
+@Test func bridgeStopsCarryingWindowsFromAnOldSnapshot() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let base = try #require(ParsedLog.date("2026-10-02T00:00:00Z"))
+    let file = directory.appendingPathComponent("claude-limits.json")
+    try ClaudeBridge.capture(try line(["rate_limits": ["five_hour": ["used_percentage": 20.0]]]),
+                             directory: directory, now: base)
+    try ClaudeBridge.capture(try line(["rate_limits": ["seven_day": ["used_percentage": 30.0]]]),
+                             directory: directory, now: base.addingTimeInterval(60))
+    var limits = try JSONDecoder().decode(LimitSnapshot.self, from: Data(contentsOf: file))
+    #expect(limits.windows.map(\.id) == ["five_hour", "seven_day"])
+    // Keep updating one window. The carried window keeps its own time and must age out.
+    for minute in stride(from: 300, through: 1800, by: 300) {
+        try ClaudeBridge.capture(try line(["rate_limits": ["seven_day": ["used_percentage": 30.0]]]),
+                                 directory: directory, now: base.addingTimeInterval(TimeInterval(minute)))
+    }
+    limits = try JSONDecoder().decode(LimitSnapshot.self, from: Data(contentsOf: file))
+    #expect(limits.windows.map(\.id) == ["seven_day"])
+}
+
+@Test func limitWindowsDecodeWithoutAPerWindowFetchTime() throws {
+    let window = try JSONDecoder().decode(LimitWindow.self,
+                                         from: Data(#"{"id":"five_hour","title":"5時間","usedPercent":20}"#.utf8))
+    #expect(window.observedAt == nil)
+    #expect(window.resetsAt == nil)
+}
+
 @Test func codexLimitsRemainVisibleOutsideTheTokenPeriod() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -293,6 +347,42 @@ private actor ProgressRecorder {
     #expect(snapshot.tokens.total == 0)
     #expect(snapshot.files == 0)
     #expect(snapshot.limits?.windows.first?.usedPercent == 75)
+    // The fallback answer is reused while the rollout files are unchanged.
+    let repeated = await scanner.scan(provider: .codex, root: directory, start: start,
+                                      now: try #require(ParsedLog.date("2026-10-02T12:00:00Z")))
+    #expect(repeated.limits?.windows.first?.usedPercent == 75)
+    // Rewriting a rollout outside the period must invalidate the reused answer. A tool can keep
+    // the old mtime, so the file's size and inode are part of the signature.
+    let updatedData = try line(["type": "event_msg", "timestamp": "2026-10-01T03:00:00Z", "payload": [
+        "type": "token_count", "rate_limits": ["primary": ["used_percent": 5.0, "window_minutes": 300]]
+    ]]) + Data([10])
+    try updatedData.write(to: file)
+    try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: file.path)
+    let updated = await scanner.scan(provider: .codex, root: directory, start: start,
+                                     now: try #require(ParsedLog.date("2026-10-02T12:00:00Z")))
+    #expect(updated.limits?.windows.first?.usedPercent == 5)
+}
+
+@Test func scannerReadsOnlyRegularLogFiles() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let regular = directory.appendingPathComponent("regular.jsonl")
+    try Data("{}\n".utf8).write(to: regular)
+    let fifo = directory.appendingPathComponent("pipe.jsonl")
+    #expect(mkfifo(fifo.path, 0o600) == 0)
+    let link = directory.appendingPathComponent("link.jsonl")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: regular)
+    let fifoLink = directory.appendingPathComponent("fifo-link.jsonl")
+    try FileManager.default.createSymbolicLink(at: fifoLink, withDestinationURL: fifo)
+    let manager = FileManager.default
+    func readable(_ url: URL) throws -> Bool {
+        try UsageScanner.isRegularLogFile(url, attributes: manager.attributesOfItem(atPath: url.path),
+                                          manager: manager)
+    }
+    #expect(try readable(regular))
+    #expect(try readable(link))
+    #expect(try !readable(fifo))
+    #expect(try !readable(fifoLink))
 }
 
 @Test func bridgeInstallerPreservesExistingStatusLineAndOtherSettings() throws {
@@ -304,7 +394,7 @@ private actor ProgressRecorder {
     try line(["statusLine": original, "theme": "dark"]).write(to: settingsURL)
     let executable = directory.appendingPathComponent("fake-helper")
     try Data("#!/bin/sh\n/bin/cat >/dev/null\n".utf8).write(to: executable)
-    let installer = BridgeInstaller(settingsURL: settingsURL, directory: support)
+    let installer = BridgeInstaller(settingsURL: settingsURL, directory: support, home: directory)
     try installer.install(executable: executable)
     #expect(installer.installed)
     try installer.install(executable: executable)
@@ -330,18 +420,95 @@ private actor ProgressRecorder {
     #expect(restored?["theme"] as? String == "dark")
 }
 
+@Test func bridgeHelperIsRefreshedAfterAnAppUpdate() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let settings = directory.appendingPathComponent("settings.json")
+    let support = directory.appendingPathComponent("support")
+    let first = directory.appendingPathComponent("first")
+    try Data("first build".utf8).write(to: first)
+    let installer = BridgeInstaller(settingsURL: settings, directory: support, home: directory)
+    try installer.install(executable: first)
+    let second = directory.appendingPathComponent("second")
+    try Data("second build".utf8).write(to: second)
+    try installer.refreshHelper(executable: second)
+    #expect(try Data(contentsOf: support.appendingPathComponent("RatokCLI")) == Data("second build".utf8))
+    // Without an installation, the helper is left alone.
+    try FileManager.default.removeItem(at: settings)
+    try installer.refreshHelper(executable: first)
+    #expect(try Data(contentsOf: support.appendingPathComponent("RatokCLI")) == Data("second build".utf8))
+}
+
 @Test func bridgeUninstallKeepsUserChangesMadeAfterInstallation() throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let settings = directory.appendingPathComponent("settings.json")
     let executable = directory.appendingPathComponent("helper")
     try Data("#!/bin/sh\n".utf8).write(to: executable)
-    let installer = BridgeInstaller(settingsURL: settings, directory: directory.appendingPathComponent("support"))
+    let installer = BridgeInstaller(settingsURL: settings, directory: directory.appendingPathComponent("support"), home: directory)
     try installer.install(executable: executable)
     try line(["statusLine": ["type": "command", "command": "my-new-command"]]).write(to: settings)
     try installer.uninstall()
     let changed = try JSONSerialization.jsonObject(with: Data(contentsOf: settings)) as? [String: Any]
     #expect((changed?["statusLine"] as? [String: Any])?["command"] as? String == "my-new-command")
+}
+
+@Test func bridgeInstallerRepairsMissingFilesWithoutLosingTheBackup() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let settings = directory.appendingPathComponent("settings.json")
+    let support = directory.appendingPathComponent("support")
+    let executable = directory.appendingPathComponent("helper")
+    try Data("#!/bin/sh\n".utf8).write(to: executable)
+    try line(["statusLine": ["type": "command", "command": "printf 'original'"]]).write(to: settings)
+    let installer = BridgeInstaller(settingsURL: settings, directory: support, home: directory)
+    try installer.install(executable: executable)
+    let backup = try Data(contentsOf: support.appendingPathComponent("previous-statusline.json"))
+    try FileManager.default.removeItem(at: support.appendingPathComponent("RatokCLI"))
+    try FileManager.default.removeItem(at: support.appendingPathComponent("claude-statusline.sh"))
+    #expect(!installer.installed)
+    try installer.install(executable: executable)
+    #expect(installer.installed)
+    #expect(try Data(contentsOf: support.appendingPathComponent("previous-statusline.json")) == backup)
+}
+
+@Test func bridgeUninstallWithoutABackupStillRemovesItsCommand() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let settings = directory.appendingPathComponent("settings.json")
+    let support = directory.appendingPathComponent("support")
+    let executable = directory.appendingPathComponent("helper")
+    try Data("#!/bin/sh\n".utf8).write(to: executable)
+    let installer = BridgeInstaller(settingsURL: settings, directory: support, home: directory)
+    try installer.install(executable: executable)
+    try FileManager.default.removeItem(at: support.appendingPathComponent("previous-statusline.json"))
+    try installer.uninstall()
+    let restored = try JSONSerialization.jsonObject(with: Data(contentsOf: settings)) as? [String: Any]
+    #expect(restored?["statusLine"] == nil)
+    #expect(!installer.installed)
+}
+
+@Test func bridgeUninstallRemovesCapturedLimitsFromBothDirectories() throws {
+    let directory = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let settings = directory.appendingPathComponent("settings.json")
+    let support = directory.appendingPathComponent("support")
+    let legacy = directory.appendingPathComponent("legacy")
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
+    try line(["statusLine": ["type": "command", "command": "echo original"]])
+        .write(to: legacy.appendingPathComponent("previous-statusline.json"))
+    try Data("legacy".utf8).write(to: legacy.appendingPathComponent("claude-limits.json"))
+    try Data("current".utf8).write(to: support.appendingPathComponent("claude-limits.json"))
+    let legacyWrapper = legacy.appendingPathComponent("claude-statusline.sh")
+    try line(["statusLine": ["type": "command", "command": "/bin/sh " + BridgeInstaller.quote(legacyWrapper.path)]])
+        .write(to: settings)
+    let installer = BridgeInstaller(settingsURL: settings, directory: support, legacyDirectory: legacy, home: directory)
+    try installer.uninstall()
+    #expect(!FileManager.default.fileExists(atPath: legacy.appendingPathComponent("claude-limits.json").path))
+    #expect(!FileManager.default.fileExists(atPath: support.appendingPathComponent("claude-limits.json").path))
+    let restored = try JSONSerialization.jsonObject(with: Data(contentsOf: settings)) as? [String: Any]
+    #expect((restored?["statusLine"] as? [String: Any])?["command"] as? String == "echo original")
 }
 
 @Test func periodsFollowLocalCalendarIncludingDST() throws {
@@ -413,6 +580,23 @@ private actor ProgressRecorder {
     #expect(snapshots[.openCodeGo]?.endpoint == .openCodeGo)
 }
 
+@Test func missingLogFolderReportsAStructuredIssueForTheProvider() async throws {
+    let missing = FileManager.default.temporaryDirectory.appendingPathComponent("ratok-missing-\(UUID())")
+    let snapshot = await UsageScanner().scan(provider: .claude, root: missing,
+                                             start: try #require(ParsedLog.date("2026-10-02T00:00:00Z")))
+    #expect(snapshot.endpoint == .claude)
+    #expect(snapshot.issues == [.noUsageLogs(providerName: "Claude")])
+}
+
+@Test func mergingSnapshotsKeepsEachWarningOnlyOnce() {
+    var first = UsageSnapshot()
+    first.issues = [.unreadableLogs, .malformedLogLines]
+    var second = UsageSnapshot()
+    second.issues = [.malformedLogLines, .unreadableLogFolder]
+    #expect(first.merging(second).issues == [.malformedLogLines, .unreadableLogFolder, .unreadableLogs])
+    #expect(first.merging(second).issues == second.merging(first).issues)
+}
+
 @Test func scannerSplitsCodexLogByModelProvider() async throws {
     let directory = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -433,3 +617,22 @@ private actor ProgressRecorder {
     #expect(snapshots[.openCodeGo]?.usageByGroup.keys.first?.tool == .codex)
 }
 
+
+@Test func duplicateClaudeRecordsKeepOneRecordsTokensWhole() throws {
+    var parsed = ParsedLog(sessionID: "session")
+    func record(input: Int, output: Int, read: Int, write: Int, model: String?) throws -> Data {
+        var message: [String: Any] = ["id": "message", "usage": [
+            "input_tokens": input, "output_tokens": output,
+            "cache_read_input_tokens": read, "cache_creation_input_tokens": write]]
+        message["model"] = model
+        return try line(["type": "assistant", "timestamp": "2026-10-02T03:00:00Z", "requestId": "r", "message": message])
+    }
+    // The first record has the larger total; the second has more cache reads but less of the rest.
+    parsed.consume(try record(input: 100, output: 50, read: 10, write: 40, model: nil), provider: .claude)
+    parsed.consume(try record(input: 5, output: 5, read: 90, write: 0, model: "claude-opus-5-5"), provider: .claude)
+    let event = try #require(parsed.events.values.first)
+    #expect(parsed.events.count == 1)
+    // Field-wise maxima would give 90 cache reads with 40 writes, which no record reported.
+    #expect(event.tokens == TokenUsage(input: 150, output: 50, cacheRead: 10, cacheWrite: 40))
+    #expect(event.group.model == "claude-opus-5-5")
+}

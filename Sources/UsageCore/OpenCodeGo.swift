@@ -31,14 +31,15 @@ public enum OpenCodeGoCredentials {
     private static let account = "api-key"
 
     public static func detect(environment: [String: String] = ProcessInfo.processInfo.environment,
-                              home: URL = FileManager.default.homeDirectoryForCurrentUser) -> OpenCodeGoCredential? {
+                              home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                              claudeDirectory: URL = UsagePaths.claude) -> OpenCodeGoCredential? {
         if let key = keychainKey() {
             return OpenCodeGoCredential(key: key, source: .keychain)
         }
         if let key = key(fromEnvironment: environment) {
             return OpenCodeGoCredential(key: key, source: .environment)
         }
-        if let key = key(fromClaudeSettings: home.appendingPathComponent(".claude/settings.json")) {
+        if let key = key(fromClaudeSettings: claudeDirectory.appendingPathComponent("settings.json")) {
             return OpenCodeGoCredential(key: key, source: .claudeSettings)
         }
         if let key = key(fromOpenCodeAuth: home.appendingPathComponent(".local/share/opencode/auth.json")) {
@@ -49,9 +50,18 @@ public enum OpenCodeGoCredentials {
 
     static func key(fromEnvironment environment: [String: String]) -> String? {
         if let key = usable(environment["OPENCODE_API_KEY"]) { return key }
-        let baseURL = environment["ANTHROPIC_BASE_URL"] ?? ""
-        guard baseURL.contains("opencode.ai/inference/go") else { return nil }
+        guard isOpenCodeGoBaseURL(environment["ANTHROPIC_BASE_URL"] ?? "") else { return nil }
         return usable(environment["ANTHROPIC_AUTH_TOKEN"])
+    }
+
+    /// Only the exact OpenCode Go HTTPS endpoint counts. A substring match would accept a
+    /// lookalike gateway and send its token to opencode.ai.
+    static func isOpenCodeGoBaseURL(_ value: String) -> Bool {
+        guard let components = URLComponents(string: value),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "opencode.ai",
+              components.port == nil || components.port == 443 else { return false }
+        return components.path == "/inference/go" || components.path.hasPrefix("/inference/go/")
     }
 
     static func key(fromClaudeSettings url: URL) -> String? {
@@ -83,8 +93,8 @@ public enum OpenCodeGoCredentials {
 
     public static func saveToKeychain(_ value: String) throws {
         guard let key = usable(value) else { throw OpenCodeGoKeychainError(status: 22) }
-        let result = Keychain.run(["add-generic-password", "-U", "-s", service, "-a", account, "-w", key])
-        guard result.status == 0 else { throw OpenCodeGoKeychainError(status: result.status) }
+        let status = Keychain.add(service: service, account: account, password: key)
+        guard status == 0 else { throw OpenCodeGoKeychainError(status: status) }
     }
 
     public static func removeFromKeychain() {
@@ -110,7 +120,7 @@ public enum OpenCodeGoAccount {
                       let percent = (value["percent"] as? NSNumber)?.doubleValue,
                       percent.isFinite else { return nil }
                 let reset = (value["resetsAt"] as? String).flatMap(ParsedLog.date)
-                return LimitWindow(id: id, title: title, usedPercent: max(0, percent), resetsAt: reset)
+                return LimitWindow(id: id, title: title, usedPercent: max(0, percent), resetsAt: reset, observedAt: now)
             }
         guard !windows.isEmpty else { return nil }
         return LimitSnapshot(windows: windows, observedAt: now)
@@ -118,17 +128,26 @@ public enum OpenCodeGoAccount {
 
     public static func readLimits(key: String, timeout: TimeInterval = 20,
                                   now: Date = Date()) async -> OpenCodeGoRead {
+        await readLimits(key: key, timeout: timeout, now: now, configuration: AccountSession.configuration())
+    }
+
+    static func readLimits(key: String, timeout: TimeInterval, now: Date,
+                           configuration: URLSessionConfiguration) async -> OpenCodeGoRead {
         guard let key = OpenCodeGoCredentials.usable(key) else { return .unauthorized }
         let url = URL(string: "https://opencode.ai/inference/go/v1/usage")!
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let session = AccountSession.make()
+        let session = AccountSession.make(configuration: configuration)
         defer { session.invalidateAndCancel() }
-        guard let (data, response) = try? await session.data(for: request),
+        guard let (data, response) = try? await AccountSession.data(for: request, session: session),
               let http = response as? HTTPURLResponse else { return .failed }
-        switch http.statusCode {
+        return readResult(statusCode: http.statusCode, data: data, now: now)
+    }
+
+    static func readResult(statusCode: Int, data: Data, now: Date) -> OpenCodeGoRead {
+        switch statusCode {
         case 200:
             guard let limits = limits(fromResponse: data, now: now) else { return .failed }
             return .available(limits)

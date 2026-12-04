@@ -229,7 +229,9 @@ public enum APIPricing {
     ]
 
     private static func rates(for model: String, endpoint: Provider?) -> Rates? {
-        if endpoint == .openCodeGo { return goCatalog[model] }
+        if endpoint == .openCodeGo {
+            return goCatalog[model] ?? goCatalog[baseModelID(model)]
+        }
         if let rates = catalog[model] { return rates }
         var normalized = model
         // Official Bedrock and Vertex IDs use the same model, with provider decorations.
@@ -241,7 +243,12 @@ public enum APIPricing {
             normalized = normalized.replacingOccurrences(of: "@([0-9]{8})$", with: "-$1", options: .regularExpression)
         }
         // Match dated snapshots only; a suffix such as "-pro" must retain its own price.
-        let base = normalized.replacingOccurrences(of: "-(?:[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2})$", with: "", options: .regularExpression)
+        let base = baseModelID(normalized)
         return catalog[aliases[base] ?? base]
+    }
+
+    /// Dated model IDs use their base model's rate; other suffixes keep their own price.
+    private static func baseModelID(_ model: String) -> String {
+        model.replacingOccurrences(of: "-(?:[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2})$", with: "", options: .regularExpression)
     }
 }
