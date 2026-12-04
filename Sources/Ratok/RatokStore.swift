@@ -2,49 +2,64 @@ import Foundation
 import Observation
 import UsageCore
 
-enum MenuBarPercentageMode: String {
-    case remaining, used
-}
-
 enum OpenCodeGoStatus {
     case idle, available, unauthorized, failed
 }
 
+/// The app's state: settings, the figures on screen, and the refresh that keeps them current.
+/// Everything it reads from outside comes through `UsageDependencies`; text for the menu bar comes
+/// from `MenuBarFormatter`.
 @Observable
 final class UsageStore {
-    var language: AppLanguage = AppLanguage(rawValue: UserDefaults.standard.string(forKey: "appLanguage") ?? "ja") ?? .japanese {
-        didSet { UserDefaults.standard.set(language.rawValue, forKey: "appLanguage") }
+    @ObservationIgnored private let dependencies: UsageDependencies
+    private var defaults: UserDefaults { dependencies.defaults }
+
+    var language: AppLanguage {
+        didSet { defaults.set(language.rawValue, forKey: "appLanguage") }
     }
-    var providerSettings: [Provider: ProviderSettings] = Dictionary(
-        uniqueKeysWithValues: Provider.allCases.map { ($0, ProviderSettings.load(for: $0)) }) {
+    var providerSettings: [Provider: ProviderSettings] {
         didSet {
             for provider in Provider.allCases where oldValue[provider] != providerSettings[provider] {
-                settings(for: provider).save(for: provider)
+                settings(for: provider).save(for: provider, defaults: defaults)
             }
-            if showsMenuBarUsage, !showsMenuBarUsage(oldValue) { Task { await refresh() } }
+            // A newly shown provider may have been skipped, and its account is polled again.
+            let sources = Provider.logSources.map { needsLogScan($0, in: oldValue) }
+            let newSources = Provider.logSources.map { needsLogScan($0, in: providerSettings) }
+            let visibilityChanged = Provider.allCases.contains {
+                oldValue[$0]?.visible != providerSettings[$0]?.visible
+            }
+            if visibilityChanged || sources != newSources
+                || (showsMenuBarUsage && !showsMenuBarUsage(oldValue)) {
+                // Invalidate a scan already in flight so it restarts with the new sources instead
+                // of applying figures for providers that were hidden when it began.
+                scanGeneration += 1
+                Task { await refresh() }
+            }
         }
     }
-    var menuBarPercentageMode = MenuBarPercentageMode(rawValue: UserDefaults.standard.string(forKey: "menuBarPercentageMode") ?? "remaining") ?? .remaining {
-        didSet { UserDefaults.standard.set(menuBarPercentageMode.rawValue, forKey: "menuBarPercentageMode") }
+    var menuBarPercentageMode: MenuBarPercentageMode {
+        didSet { defaults.set(menuBarPercentageMode.rawValue, forKey: "menuBarPercentageMode") }
     }
-    var showsMenuBarPercentSign = UserDefaults.standard.object(forKey: "showsMenuBarPercentSign") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(showsMenuBarPercentSign, forKey: "showsMenuBarPercentSign") }
+    var showsMenuBarPercentSign: Bool {
+        didSet { defaults.set(showsMenuBarPercentSign, forKey: "showsMenuBarPercentSign") }
     }
-    var includeCacheInMenuBarTokens = UserDefaults.standard.bool(forKey: "includeCacheInMenuBarTokens") {
-        didSet { UserDefaults.standard.set(includeCacheInMenuBarTokens, forKey: "includeCacheInMenuBarTokens") }
+    var includeCacheInMenuBarTokens: Bool {
+        didSet { defaults.set(includeCacheInMenuBarTokens, forKey: "includeCacheInMenuBarTokens") }
     }
-    var menuBarPeriod = UsagePeriod(rawValue: UserDefaults.standard.string(forKey: "menuBarPeriod") ?? "today") ?? .today {
+    var menuBarPeriod: UsagePeriod {
         didSet {
-            UserDefaults.standard.set(menuBarPeriod.rawValue, forKey: "menuBarPeriod")
+            defaults.set(menuBarPeriod.rawValue, forKey: "menuBarPeriod")
             guard oldValue != menuBarPeriod else { return }
-            menuBarSnapshots = openCodeGoSnapshots
+            // The new period has not been counted yet; limits stay on screen through `snapshots`,
+            // while cost and token figures show as unavailable rather than as zero.
+            menuBarSnapshots = [:]
             if showsMenuBarUsage { Task { await refresh() } }
         }
     }
-    var period = UsagePeriod(rawValue: UserDefaults.standard.string(forKey: "period") ?? "today") ?? .today {
+    var period: UsagePeriod {
         didSet {
             guard oldValue != period else { return }
-            UserDefaults.standard.set(period.rawValue, forKey: "period")
+            defaults.set(period.rawValue, forKey: "period")
             // Keep the menu bar's figures while the dashboard switches to another period.
             if oldValue == menuBarPeriod { menuBarSnapshots = snapshots }
             // Limits do not depend on the period, so they stay on screen while the new period is counted.
@@ -55,8 +70,8 @@ final class UsageStore {
             countingUsage = false
         }
     }
-    var grouping = UsageGrouping(rawValue: UserDefaults.standard.string(forKey: "usageGrouping") ?? "model") ?? .model {
-        didSet { UserDefaults.standard.set(grouping.rawValue, forKey: "usageGrouping") }
+    var grouping: UsageGrouping {
+        didSet { defaults.set(grouping.rawValue, forKey: "usageGrouping") }
     }
     var snapshots: [Provider: UsageSnapshot] = [:]
     /// Providers with no figures on screen yet for the selected period.
@@ -66,6 +81,9 @@ final class UsageStore {
     /// Usage for the menu bar period, scanned only when it differs from the dashboard period.
     var menuBarSnapshots: [Provider: UsageSnapshot] = [:]
     var openCodeGoKeySource: OpenCodeGoKeySource?
+    /// True until the background credential lookup finishes, so the UI does not show "not set"
+    /// for a key that exists in the Keychain.
+    private(set) var openCodeGoCheckingCredential = true
     var openCodeGoStatus: OpenCodeGoStatus = .idle
     var openCodeGoRefreshing = false
     var codexResetCredits: ResetCreditSnapshot?
@@ -77,19 +95,21 @@ final class UsageStore {
     @ObservationIgnored private var openCodeGoRequestedAt: Date?
     @ObservationIgnored private var openCodeGoNextFetch: Date?
     @ObservationIgnored private var openCodeGoGeneration = 0
+    /// Bumped when the user saves or removes a key, so a slow startup detection cannot overwrite it.
+    @ObservationIgnored private var credentialGeneration = 0
     var refreshing = false
     var updatedAt: Date?
-    var bridgeInstalled = BridgeInstaller().installed
+    var bridgeInstalled: Bool
     var error: String?
-    // Separate scanners so the Claude and ChatGPT logs are counted at the same time.
-    @ObservationIgnored private let claudeScanner = UsageScanner()
-    @ObservationIgnored private let codexScanner = UsageScanner()
     /// Figures streamed so far, keyed by the log source they came from.
     @ObservationIgnored private var liveScans: [Provider: [Provider: UsageSnapshot]] = [:]
     @ObservationIgnored private var scanGeneration = 0
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var resetCreditsRequestedAt: Date?
     @ObservationIgnored private var resetCreditsNextFetch: Date?
+    /// A refresh requested while another one was running; it runs once that pass finishes.
+    @ObservationIgnored private var refreshQueued = false
+    @ObservationIgnored private var manualRefreshQueued = false
 
     func settings(for provider: Provider) -> ProviderSettings {
         providerSettings[provider] ?? ProviderSettings()
@@ -110,11 +130,6 @@ final class UsageStore {
         Provider.menuBarOrder.filter(isVisible)
     }
 
-    /// Log-backed providers shown in the dashboard. OpenCode Go has its own account card.
-    var visibleUsageProviders: [Provider] {
-        visibleProviders.filter { $0 != .openCodeGo }
-    }
-
     /// OpenCode Go has no useful menu bar entry until a key has been found or saved.
     var menuBarProviders: [Provider] {
         visibleProviders.filter { $0 != .openCodeGo || openCodeGoKeySource != nil }
@@ -122,13 +137,6 @@ final class UsageStore {
 
     var openCodeGoKeyConfigured: Bool { openCodeGoKeySource != nil }
     var openCodeGoUsesSavedKey: Bool { openCodeGoKeySource == .keychain }
-
-    private var openCodeGoSnapshots: [Provider: UsageSnapshot] {
-        guard let snapshot = openCodeGoLastSnapshot else { return [:] }
-        var go = snapshot
-        go.endpoint = .openCodeGo
-        return [.openCodeGo: go]
-    }
 
     /// Limits come from the OpenCode Go account API; token counts come from local logs.
     private func applyOpenCodeGoLimits(to snapshots: inout [Provider: UsageSnapshot]) {
@@ -141,35 +149,6 @@ final class UsageStore {
             }
         }
         snapshots[.openCodeGo] = go
-    }
-
-    private func menuPercentage(for provider: Provider, window: LimitWindow?) -> Double? {
-        if menuBarPercentageMode == .used {
-            return window?.usedPercent.isFinite == true ? window?.usedPercent : nil
-        }
-        return provider == .claude
-            ? window?.lastKnownRemainingPercent
-            : window?.remainingPercent(at: Date())
-    }
-
-    func menuPercentageText(for provider: Provider, window: LimitWindow?) -> String {
-        guard let percentage = menuPercentage(for: provider, window: window) else { return "—" }
-        return String(format: "%.0f%%", percentage.rounded())
-    }
-
-    /// Windows chosen for the menu bar; nil marks one the provider has not reported yet.
-    func menuBarWindows(for provider: Provider) -> [LimitWindow?] {
-        let kinds = settings(for: provider).limitWindows
-        return snapshots[provider]?.limits?.menuBarWindows(for: kinds) ?? kinds.map { _ in nil }
-    }
-
-    func menuBarValue(for provider: Provider) -> String {
-        let windows = menuBarWindows(for: provider)
-        let percentages = windows.map { window in window.flatMap { menuPercentage(for: provider, window: $0) } }
-        guard percentages.contains(where: { $0 != nil }) else { return "—" }
-        // One trailing % covers every window: "42/80%" instead of "42%/80%".
-        return percentages.map { $0.map { String(format: "%.0f", $0.rounded()) } ?? "—" }
-            .joined(separator: "/") + (showsMenuBarPercentSign ? "%" : "")
     }
 
     var showsMenuBarUsage: Bool { showsMenuBarUsage(providerSettings) }
@@ -192,151 +171,143 @@ final class UsageStore {
         return awaitingProviders.contains(provider) ? nil : snapshots[provider]
     }
 
-    func menuBarValues(for provider: Provider) -> [String] {
-        let settings = settings(for: provider)
-        var values: [String] = []
-        if !settings.limitWindows.isEmpty { values.append(menuBarValue(for: provider)) }
-        let usage = menuBarUsage(for: provider)
-        if settings.showsCost { values.append(usage.map { menuBarCostText($0.estimatedCost) } ?? "—") }
-        if settings.showsTokens { values.append(usage.map { compact(menuBarTokenCount($0.tokens)) } ?? "—") }
-        return values
+    /// The menu bar's text for the settings and figures on screen now.
+    var menuBarFormatter: MenuBarFormatter {
+        var usage: [Provider: UsageSnapshot] = [:]
+        for provider in Provider.allCases { usage[provider] = menuBarUsage(for: provider) }
+        return MenuBarFormatter(language: language, percentageMode: menuBarPercentageMode,
+                                showsPercentSign: showsMenuBarPercentSign, includesCache: includeCacheInMenuBarTokens,
+                                period: menuBarPeriod, now: dependencies.now(), settings: providerSettings,
+                                limits: snapshots.compactMapValues(\.limits), usage: usage)
     }
 
-    private func menuBarTokenCount(_ tokens: TokenUsage) -> Int {
-        includeCacheInMenuBarTokens ? tokens.total : tokens.uncachedTotal
-    }
+    func menuBarValues(for provider: Provider) -> [String] { menuBarFormatter.values(for: provider) }
 
-    private func menuBarCostText(_ cost: CostEstimate) -> String {
-        guard let amount = cost.amountUSD else { return "—" }
-        // Cents only add width once the amount reaches two digits.
-        guard amount >= 10 else { return cost.displayText }
-        let dollars = amount.formatted(.currency(code: "USD").precision(.fractionLength(0)).locale(Locale(identifier: "en_US")))
-        return dollars + (cost.isPartial ? "*" : "")
-    }
+    func menuHelp(for provider: Provider) -> String { menuBarFormatter.help(for: provider) }
 
-    func menuHelp(for provider: Provider) -> String {
-        let settings = settings(for: provider)
-        var lines = settings.limitWindows.isEmpty ? [] : [limitHelp(for: provider)]
-        if settings.showsUsage { lines.append(usageHelp(for: provider)) }
-        return lines.isEmpty ? provider.name : lines.joined(separator: "\n")
-    }
+    init(dependencies: UsageDependencies = .live) {
+        self.dependencies = dependencies
+        let defaults = dependencies.defaults
+        let savedLanguage = defaults.string(forKey: "appLanguage").flatMap(AppLanguage.init(rawValue:))
+        let initialLanguage = savedLanguage
+            ?? AppLanguage.initial(defaults: defaults, system: dependencies.systemLanguage())
+        // Decided once and saved, so a later change of the macOS language does not switch the app.
+        if savedLanguage == nil { defaults.set(initialLanguage.rawValue, forKey: "appLanguage") }
+        language = initialLanguage
+        providerSettings = Dictionary(uniqueKeysWithValues: Provider.allCases.map {
+            ($0, ProviderSettings.load(for: $0, defaults: defaults))
+        })
+        menuBarPercentageMode = defaults.string(forKey: "menuBarPercentageMode")
+            .flatMap(MenuBarPercentageMode.init(rawValue:)) ?? .remaining
+        showsMenuBarPercentSign = defaults.object(forKey: "showsMenuBarPercentSign") as? Bool ?? true
+        includeCacheInMenuBarTokens = defaults.bool(forKey: "includeCacheInMenuBarTokens")
+        menuBarPeriod = defaults.string(forKey: "menuBarPeriod").flatMap(UsagePeriod.init(rawValue:)) ?? .today
+        period = defaults.string(forKey: "period").flatMap(UsagePeriod.init(rawValue:)) ?? .today
+        grouping = defaults.string(forKey: "usageGrouping").flatMap(UsageGrouping.init(rawValue:)) ?? .model
+        bridgeInstalled = dependencies.bridgeInstalled()
 
-    private func usageHelp(for provider: Provider) -> String {
-        let period = periodTitle(menuBarPeriod, language: language)
-        guard let usage = menuBarUsage(for: provider) else {
-            return localized("\(provider.name): \(period)の使用量を集計中", "\(provider.name): loading usage for \(period)", language: language)
-        }
-        let settings = settings(for: provider)
-        var parts: [String] = []
-        if settings.showsCost {
-            let cost = usage.estimatedCost
-            let text = cost.amountUSD == nil && language == .english ? "Unpriced" : cost.displayText
-            parts.append(localized("API換算 推定コスト \(text)", "estimated API cost \(text)", language: language))
-        }
-        if settings.showsTokens {
-            let tokens = usage.tokens
-            let count = menuBarTokenCount(tokens).formatted()
-            let input = (includeCacheInMenuBarTokens ? tokens.input : tokens.uncachedInput).formatted()
-            let cache = includeCacheInMenuBarTokens
-                ? localized("キャッシュ込み", "including cache", language: language)
-                : localized("キャッシュ除く", "excluding cache", language: language)
-            parts.append(localized("トークン \(count)（入力 \(input) · 出力 \(tokens.output.formatted())、\(cache)）",
-                                   "\(count) tokens (input \(input) · output \(tokens.output.formatted()), \(cache))",
-                                   language: language))
-        }
-        return localized("\(provider.name): \(period)の\(parts.joined(separator: "、"))",
-                         "\(provider.name): \(period) \(parts.joined(separator: ", "))", language: language)
-    }
-
-    private func limitHelp(for provider: Provider) -> String {
-        let windows = menuBarWindows(for: provider)
-        guard windows.contains(where: { $0 != nil }) else {
-            return language == .japanese ? "\(provider.name): 制限未取得" : "\(provider.name): limits unavailable"
-        }
-        let kinds = settings(for: provider).limitWindows
-        return zip(kinds, windows).map { kind, window in
-            guard let window else {
-                let title = limitKindTitle(kind, language: language)
-                return language == .japanese ? "\(provider.name): \(title)枠は未取得" : "\(provider.name): \(title) unavailable"
+        // Detection reads the Keychain through a helper process, which can take a moment or show
+        // an access prompt. Doing it in the background lets the menu bar appear immediately.
+        let generation = credentialGeneration
+        // A key detected after launch can turn menu-bar usage on when OpenCode Go was the only
+        // shown provider. Otherwise the launch scan already covered the menu bar's period.
+        let menuBarUsageBeforeCredential = showsMenuBarUsage
+        Task { [weak self] in
+            // `security` can wait on a locked keychain or an access prompt. Stop showing the
+            // checking state after a while so the card offers the set-key action instead.
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(10))
+                self?.openCodeGoCheckingCredential = false
             }
-            return windowHelp(for: provider, window: window)
-        }.joined(separator: "\n")
-    }
-
-    private func windowHelp(for provider: Provider, window: LimitWindow) -> String {
-        let title = localizedWindowTitle(window, language: language)
-        let value = menuPercentageText(for: provider, window: window)
-        if menuBarPercentageMode == .used {
-            return language == .japanese
-                ? "\(provider.name): \(title)枠の使用量（最終取得） \(value)"
-                : "\(provider.name): \(title) used at last fetch \(value)"
-        }
-        if provider == .claude {
-            if language == .english {
-                let status = window.expired(at: Date()) ? " (reset; waiting for refresh)" : ""
-                return "\(provider.name): \(title) remaining at last fetch \(value)\(status)"
-            }
-            let status = window.expired(at: Date()) ? "（リセット済み・再取得待ち）" : ""
-            return "\(provider.name): \(title)枠の最終取得残量 \(value)\(status)"
-        }
-        if window.expired(at: Date()) {
-            return language == .japanese ? "\(provider.name): \(title)枠の再取得待ち" : "\(provider.name): \(title) waiting for refresh"
-        }
-        return language == .japanese ? "\(provider.name): \(title)枠の残量 \(value)" : "\(provider.name): \(title) remaining \(value)"
-    }
-
-    init() {
-        let credential = OpenCodeGoCredentials.detect()
-        openCodeGoKey = credential?.key
-        openCodeGoKeySource = credential?.source
-        refreshTask = Task { [weak self] in
-            while !Task.isCancelled {
-                await self?.refresh()
-                try? await Task.sleep(for: .seconds(30))
+            guard let detect = self?.dependencies.detectOpenCodeGoCredential else { return }
+            let credential = await detect()
+            guard let self, generation == self.credentialGeneration else { return }
+            self.openCodeGoKey = credential?.key
+            self.openCodeGoKeySource = credential?.source
+            self.openCodeGoCheckingCredential = false
+            if credential != nil {
+                self.refreshOpenCodeGo(force: true)
+                // Only a scan skipped because OpenCode Go had no key yet needs repeating. Its
+                // token figures come from the logs; the limits are merged by the fetch above.
+                if !menuBarUsageBeforeCredential, self.menuBarScanPeriod != nil { await self.refresh() }
             }
         }
+        if bridgeInstalled { dependencies.refreshBridgeHelper() }
+        if dependencies.polls {
+            refreshTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    await self?.refresh()
+                    try? await Task.sleep(for: .seconds(30))
+                }
+            }
+        }
+    }
+
+    /// Whether a log tree has to be read: its own provider is visible, or OpenCode Go is, because
+    /// OpenCode Go's token figures are counted from both the Claude Code and Codex logs.
+    private func needsLogScan(_ source: Provider, in settings: [Provider: ProviderSettings]) -> Bool {
+        settings[source]?.visible == true || settings[.openCodeGo]?.visible == true
+    }
+
+    private func needsLogScan(_ source: Provider) -> Bool {
+        needsLogScan(source, in: providerSettings)
     }
 
     func refresh(manual: Bool = false) async {
-        guard !refreshing else { return }
-        refreshing = true
-        defer { refreshing = false }
-        refreshCodexAccount(force: manual)
-        refreshClaudeAccount(force: manual)
-        refreshOpenCodeGo(force: manual)
-        let selectedPeriod = period
-        let selectedMenuBarPeriod = menuBarScanPeriod
-        let now = Date()
-        let generation = scanGeneration
-        // Stream figures while counting only when the screen has nothing for this period yet.
-        let streaming = !awaitingProviders.isEmpty || snapshots.isEmpty
-        if streaming {
-            liveScans = [:]
-            countingUsage = true
-        }
-        let usage = await scanUsage(start: selectedPeriod.start(now: now), now: now, generation: generation,
-                                    period: selectedPeriod, streaming: streaming)
-        countingUsage = false
-        var menuUsage: [Provider: UsageSnapshot] = [:]
-        if let selectedMenuBarPeriod {
-            menuUsage = await scanUsage(start: selectedMenuBarPeriod.start(now: now), now: now, generation: generation,
-                                        period: selectedPeriod, streaming: false)
-        }
-        // A period selection can change while disk reads are in progress.
-        guard selectedPeriod == period, selectedMenuBarPeriod == menuBarScanPeriod, generation == scanGeneration else {
-            refreshing = false
-            await refresh()
+        guard !refreshing else {
+            // A request made while a scan runs is honored as soon as that pass finishes, so a
+            // manual click is never silently dropped.
+            refreshQueued = true
+            manualRefreshQueued = manualRefreshQueued || manual
             return
         }
-        snapshots = usage
-        menuBarSnapshots = menuUsage
-        awaitingProviders = []
-        liveScans = [:]
-        applyOpenCodeGoLimits(to: &snapshots)
-        applyOpenCodeGoLimits(to: &menuBarSnapshots)
-        mergeAccountLimits()
-        updatedAt = Date()
-        bridgeInstalled = BridgeInstaller().installed
+        refreshing = true
+        defer { refreshing = false }
+        var force = manual
+        while true {
+            // Hidden providers need neither a network call nor an app-server launch.
+            if isVisible(.codex) { refreshCodexAccount(force: force) }
+            if isVisible(.claude) { refreshClaudeAccount(force: force) }
+            if isVisible(.openCodeGo) { refreshOpenCodeGo(force: force) }
+            let selectedPeriod = period
+            let selectedMenuBarPeriod = menuBarScanPeriod
+            let now = dependencies.now()
+            let generation = scanGeneration
+            // Stream figures while counting only when the screen has nothing for this period yet.
+            let streaming = !awaitingProviders.isEmpty || snapshots.isEmpty
+            if streaming {
+                liveScans = [:]
+                countingUsage = true
+            }
+            let usage = await scanUsage(start: selectedPeriod.start(now: now), now: now, generation: generation,
+                                        period: selectedPeriod, streaming: streaming)
+            countingUsage = false
+            var menuUsage: [Provider: UsageSnapshot] = [:]
+            if let selectedMenuBarPeriod {
+                menuUsage = await scanUsage(start: selectedMenuBarPeriod.start(now: now), now: now, generation: generation,
+                                            period: selectedPeriod, streaming: false)
+            }
+            // A period selection or provider visibility can change while disk reads are in progress.
+            if selectedPeriod != period || selectedMenuBarPeriod != menuBarScanPeriod || generation != scanGeneration {
+                force = force || manualRefreshQueued
+                refreshQueued = false
+                manualRefreshQueued = false
+                continue
+            }
+            snapshots = usage
+            menuBarSnapshots = menuUsage
+            awaitingProviders = []
+            liveScans = [:]
+            applyOpenCodeGoLimits(to: &snapshots)
+            applyOpenCodeGoLimits(to: &menuBarSnapshots)
+            mergeAccountLimits()
+            updatedAt = dependencies.now()
+            bridgeInstalled = dependencies.bridgeInstalled()
+            guard refreshQueued else { return }
+            refreshQueued = false
+            force = manualRefreshQueued
+            manualRefreshQueued = false
+        }
     }
 
     private func scanUsage(start: Date, now: Date, generation: Int, period selectedPeriod: UsagePeriod,
@@ -348,12 +319,8 @@ final class UsageStore {
                 await self.applyPartial(snapshots, from: root, generation: generation, period: selectedPeriod)
             }
         }
-        async let claude = claudeScanner.scanByEndpoint(
-            provider: .claude, root: UsagePaths.claude.appendingPathComponent("projects"),
-            start: start, now: now, bridge: UsagePaths.claudeLimits, progress: progress(for: .claude))
-        async let codex = codexScanner.scanByEndpoint(
-            provider: .codex, root: UsagePaths.codex.appendingPathComponent("sessions"),
-            start: start, now: now, progress: progress(for: .codex))
+        async let claude = scanLogSource(.claude, start: start, now: now, progress: progress(for: .claude))
+        async let codex = scanLogSource(.codex, start: start, now: now, progress: progress(for: .codex))
         let (claudeSnapshots, codexSnapshots) = await (claude, codex)
         var merged: [Provider: UsageSnapshot] = [:]
         for snapshots in [claudeSnapshots, codexSnapshots] {
@@ -362,6 +329,14 @@ final class UsageStore {
             }
         }
         return merged
+    }
+
+    /// Reads one log tree when a visible provider needs it. Hiding Claude or ChatGPT skips its
+    /// logs, but OpenCode Go keeps both trees in use because its token figures come from each.
+    private func scanLogSource(_ source: Provider, start: Date, now: Date,
+                               progress: (@Sendable ([Provider: UsageSnapshot]) async -> Void)?) async -> [Provider: UsageSnapshot] {
+        guard needsLogScan(source) else { return [:] }
+        return await dependencies.scanLogs(source, start, now, progress)
     }
 
     /// Shows the figures one log source has counted so far, while the other one is still being read.
@@ -405,11 +380,11 @@ final class UsageStore {
 
     private func refreshClaudeAccount(force: Bool) {
         // Read every 5 minutes like Codex; a failed read keeps the last known value until the next one.
-        let now = Date()
+        let now = dependencies.now()
         if let last = claudeAccountRequestedAt, now.timeIntervalSince(last) < (force ? 10 : 300) { return }
         claudeAccountRequestedAt = now
         Task {
-            guard let limits = await ClaudeAccount.readLimits() else { return }
+            guard let limits = await dependencies.readClaudeAccount() else { return }
             claudeAccountLimits = limits
             mergeAccountLimits()
         }
@@ -418,15 +393,15 @@ final class UsageStore {
     private func refreshCodexAccount(force: Bool) {
         // The answer comes from the network: limits are read every 5 minutes, and banked resets, which
         // rarely change, on their own slower schedule when no limits are returned.
-        let now = Date()
+        let now = dependencies.now()
         if let last = resetCreditsRequestedAt, now.timeIntervalSince(last) < 10 { return }
         if !force, let next = resetCreditsNextFetch, now < next { return }
         resetCreditsRequestedAt = now
         // Until the answer arrives, don't start a second read on the next 30-second tick.
         resetCreditsNextFetch = now.addingTimeInterval(300)
         Task {
-            let read = await Task.detached(operation: { CodexAppServer.readAccount() }).value
-            let finished = Date()
+            let read = await dependencies.readCodexAccount()
+            let finished = dependencies.now()
             switch read.resetCredits {
             case .available(let credits):
                 codexResetCredits = credits
@@ -448,7 +423,7 @@ final class UsageStore {
 
     private func refreshOpenCodeGo(force: Bool) {
         guard let key = openCodeGoKey else { return }
-        let now = Date()
+        let now = dependencies.now()
         if let last = openCodeGoRequestedAt, now.timeIntervalSince(last) < (force ? 10 : 300) { return }
         if !force, let next = openCodeGoNextFetch, now < next { return }
         openCodeGoRequestedAt = now
@@ -457,8 +432,8 @@ final class UsageStore {
         openCodeGoRefreshing = true
         let generation = openCodeGoGeneration
         Task {
-            let read = await OpenCodeGoAccount.readLimits(key: key)
-            let finished = Date()
+            let read = await dependencies.readOpenCodeGo(key)
+            let finished = dependencies.now()
             guard generation == openCodeGoGeneration else { return }
             openCodeGoRefreshing = false
             switch read {
@@ -471,30 +446,25 @@ final class UsageStore {
                 openCodeGoNextFetch = finished.addingTimeInterval(300)
             case .unauthorized:
                 openCodeGoStatus = .unauthorized
-                openCodeGoLastSnapshot = openCodeGoSnapshot(issue: "OpenCode GoのAPIキーが無効です。")
+                openCodeGoLastSnapshot = openCodeGoSnapshot(issue: .openCodeGoInvalidKey)
             case .failed:
                 openCodeGoStatus = .failed
-                openCodeGoLastSnapshot = openCodeGoSnapshot(issue: "OpenCode Goの利用状況を取得できませんでした。")
+                openCodeGoLastSnapshot = openCodeGoSnapshot(issue: .openCodeGoUnavailable)
             }
             openCodeGoNextFetch = min(openCodeGoNextFetch ?? .distantFuture, finished.addingTimeInterval(300))
-            if let account = openCodeGoLastSnapshot {
-                // The API only knows limits; keep the token figures the local logs already counted.
-                var go = snapshots[.openCodeGo] ?? UsageSnapshot()
-                go.endpoint = .openCodeGo
-                go.limits = account.limits
-                go.issues = account.issues
-                snapshots[.openCodeGo] = go
-                if var menuGo = menuBarSnapshots[.openCodeGo] {
-                    menuGo.endpoint = .openCodeGo
-                    menuGo.limits = account.limits
-                    menuGo.issues = account.issues
-                    menuBarSnapshots[.openCodeGo] = menuGo
+            if openCodeGoLastSnapshot != nil {
+                // The API only knows limits; keep the token figures and warnings the local logs
+                // already counted, and leave the menu bar's separate period untouched when the
+                // dashboard's scan has not produced an OpenCode Go entry for it.
+                applyOpenCodeGoLimits(to: &snapshots)
+                if menuBarSnapshots[.openCodeGo] != nil {
+                    applyOpenCodeGoLimits(to: &menuBarSnapshots)
                 }
             }
         }
     }
 
-    private func openCodeGoSnapshot(issue: String) -> UsageSnapshot {
+    private func openCodeGoSnapshot(issue: UsageIssue) -> UsageSnapshot {
         var snapshot = openCodeGoLastSnapshot ?? UsageSnapshot()
         snapshot.endpoint = .openCodeGo
         snapshot.issues = [issue]
@@ -502,7 +472,7 @@ final class UsageStore {
     }
 
     func saveOpenCodeGoKey(_ key: String) throws {
-        try OpenCodeGoCredentials.saveToKeychain(key)
+        try dependencies.saveOpenCodeGoKey(key)
         resetOpenCodeGo(OpenCodeGoCredential(key: key.trimmingCharacters(in: .whitespacesAndNewlines),
                                              source: .keychain))
         error = nil
@@ -510,14 +480,27 @@ final class UsageStore {
     }
 
     func removeOpenCodeGoKey() {
-        OpenCodeGoCredentials.removeFromKeychain()
-        resetOpenCodeGo(OpenCodeGoCredentials.detect())
-        if openCodeGoKey != nil { refreshOpenCodeGo(force: true) }
+        dependencies.removeOpenCodeGoKey()
+        // The remaining sources (environment, settings files) are looked up off the main actor
+        // too: the same Keychain helper that can block at launch runs during the lookup.
+        resetOpenCodeGo(nil)
+        let generation = credentialGeneration
+        let detect = dependencies.detectOpenCodeGoCredential
+        Task { [weak self] in
+            let credential = await detect()
+            guard let self, generation == self.credentialGeneration else { return }
+            self.openCodeGoKey = credential?.key
+            self.openCodeGoKeySource = credential?.source
+            self.openCodeGoCheckingCredential = false
+            if credential != nil { self.refreshOpenCodeGo(force: true) }
+        }
     }
 
     /// Switches to a credential and clears the last answer, so the card does not show the old key's
     /// figures while the new key is checked.
     private func resetOpenCodeGo(_ credential: OpenCodeGoCredential?) {
+        credentialGeneration += 1
+        openCodeGoCheckingCredential = false
         openCodeGoKey = credential?.key
         openCodeGoKeySource = credential?.source
         openCodeGoLastSnapshot = nil
@@ -541,19 +524,28 @@ final class UsageStore {
 
     func toggleBridge() {
         do {
-            let installer = BridgeInstaller()
-            if installer.installed { try installer.uninstall() }
-            else {
-                guard let executable = Bundle.main.executableURL else { throw CocoaError(.fileNoSuchFile) }
-                try installer.install(executable: executable)
-            }
-            bridgeInstalled = installer.installed
+            if dependencies.bridgeInstalled() { try dependencies.disconnectBridge() }
+            else { try dependencies.connectBridge() }
+            bridgeInstalled = dependencies.bridgeInstalled()
             error = nil
             Task { await refresh() }
         } catch {
-            self.error = language == .japanese
-                ? "Claude連携を変更できませんでした: \(error.localizedDescription)"
-                : "Could not change Claude integration: \(error.localizedDescription)"
+            self.error = localized("Claude連携を変更できませんでした: \(bridgeErrorText(error))",
+                                   "Could not change Claude integration: \(bridgeErrorText(error))", language: language)
+        }
+    }
+
+    private func bridgeErrorText(_ error: any Error) -> String {
+        switch error as? BridgeInstallerError {
+        case .settingsLinkUnusable(let path):
+            localized("\(path) はシンボリックリンクですが、リンク先が自分の所有する通常ファイルではないため変更しませんでした。",
+                      "\(path) is a symbolic link whose target is not a regular file you own, so it was left unchanged.",
+                      language: language)
+        case .unsafeSupportDirectory(let path):
+            localized("\(path) は他のユーザーや同期サービスが書き換えられる場所にあるため使えません。",
+                      "\(path) could be changed by other users or a sync service, so it is not used.", language: language)
+        case nil:
+            error.localizedDescription
         }
     }
 }

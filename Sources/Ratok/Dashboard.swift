@@ -9,20 +9,24 @@ struct Dashboard: View {
     var dismissesOnSettings = true
     @Environment(\.dismiss) private var dismiss
     @State private var editingOpenCodeGoKey = false
-    private var dashboardWidth: CGFloat { store.visibleProviders.count >= 3 ? 990 : 660 }
+    /// One card's share of the width; it grows with the text size so figures and labels still fit.
+    @ScaledMetric(relativeTo: .body) private var columnWidth: CGFloat = 330
+    private var dashboardWidth: CGFloat { columnWidth * (store.visibleProviders.count >= 3 ? 3 : 2) }
     var body: some View {
         VStack(spacing: 10) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Ratok").font(.system(size: 18, weight: .semibold, design: .rounded))
+                    Text("Ratok").scaledFont(18, relativeTo: .title2, weight: .semibold, design: .rounded)
                     Text(localized("ChatGPT・Claude・OpenCode Goの使用状況", "ChatGPT, Claude, and OpenCode Go usage", language: store.language)).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button { Task { await store.refresh(manual: true) } } label: {
                     Image(systemName: "arrow.clockwise").frame(width: 28, height: 28)
-                }.buttonStyle(.borderless).disabled(store.refreshing).help(localized("使用状況を更新", "Refresh usage", language: store.language))
+                }.buttonStyle(.borderless).disabled(store.refreshing)
+                    .accessibilityLabel(localized("使用状況を更新", "Refresh usage", language: store.language))
+                    .help(localized("使用状況を更新", "Refresh usage", language: store.language))
             }
-            if !store.visibleUsageProviders.isEmpty {
+            if !store.visibleProviders.isEmpty {
                 Picker(localized("集計期間", "Period", language: store.language), selection: $store.period) {
                     ForEach(UsagePeriod.allCases) { Text(periodTitle($0, language: store.language)).tag($0) }
                 }.pickerStyle(.segmented)
@@ -59,10 +63,10 @@ struct Dashboard: View {
             }
             if let error = store.error { Text(error).font(.caption).foregroundStyle(.red) }
             Text(localized("トークンはこのMacのログから集計（入力はキャッシュ込み）。Claude・ChatGPTの制限はアカウント全体の最終取得値、OpenCode Goはアカウント全体の使用率をAPIから取得します。", "Tokens are counted from logs on this Mac (input includes cache). Claude and ChatGPT limits show the latest account-wide values; OpenCode Go reads account-wide usage from its API.", language: store.language))
-                .font(.system(size: 10)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-            if !store.visibleUsageProviders.isEmpty {
+                .scaledFont(10).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            if !store.visibleProviders.isEmpty {
                 Text(localized("推定コストはAPI標準単価での換算額（USD）。サブスクの請求額とは異なります。", "Estimated cost uses standard API rates (USD); it is not your subscription bill.", language: store.language))
-                    .font(.system(size: 10)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+                    .scaledFont(10).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
                     .help(pricingAssumptions(language: store.language))
             }
             HStack {
@@ -70,8 +74,8 @@ struct Dashboard: View {
                     ProgressView().controlSize(.mini)
                     Text(localized("集計中…", "Loading usage…", language: store.language)).font(.caption).foregroundStyle(.secondary)
                 } else if let updated = store.updatedAt {
-                    Text(localized("更新 \(updated.formatted(date: .omitted, time: .shortened)) · 30秒ごと", "Updated \(updated.formatted(date: .omitted, time: .shortened)) · every 30 sec", language: store.language))
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                    Text(localized("更新 \(updated.formatted(.dateTime.hour().minute().locale(store.language.locale))) · 30秒ごと", "Updated \(updated.formatted(.dateTime.hour().minute().locale(store.language.locale))) · every 30 sec", language: store.language))
+                        .scaledFont(10).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Menu {
@@ -82,7 +86,12 @@ struct Dashboard: View {
                     Divider()
                     Button(localized("Ratokを終了", "Quit Ratok", language: store.language)) { NSApplication.shared.terminate(nil) }
                         .keyboardShortcut("q")
-                } label: { Image(systemName: "gearshape") }.menuStyle(.borderlessButton).fixedSize()
+                } label: {
+                    Image(systemName: "gearshape")
+                        .accessibilityLabel(localized("メニュー", "Menu", language: store.language))
+                }.menuStyle(.borderlessButton).fixedSize()
+                    // The menu keeps the item titles it was built with; a new identity rebuilds it in the new language.
+                    .id(store.language)
             }
         }
         .padding(14).frame(width: dashboardWidth)
@@ -126,10 +135,12 @@ private struct ProviderCard: View {
                 Divider()
                 LimitsHeader(observedAt: snapshot.limits?.observedAt, language: language)
                 if let limits = snapshot.limits, !limits.windows.isEmpty {
-                    ForEach(limits.windows) { window in LimitRow(window: window, accent: accent, language: language) }
+                    ForEach(limits.windows) { window in
+                        LimitRow(window: window, accent: accent, language: language, newestFetch: limits.observedAt)
+                    }
                     if Date().timeIntervalSince(limits.observedAt) > 600 {
                         Text(localized("過去の取得値です。\(provider.name)の利用時に更新されます。", "This value is from an earlier fetch. It updates when you use \(provider.name).", language: language))
-                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                            .scaledFont(10).foregroundStyle(.secondary)
                     }
                 } else if provider == .claude {
                     VStack(alignment: .leading, spacing: 6) {
@@ -152,7 +163,7 @@ private struct ProviderCard: View {
                         Text(localized("リセット権", "Banked resets", language: language)).font(.caption)
                         Spacer()
                         Link(localized("claude.aiで確認", "Check on claude.ai", language: language), destination: usage)
-                            .font(.system(size: 11))
+                            .scaledFont(11, relativeTo: .subheadline)
                     }
                 }
                 ForEach(snapshot.issues, id: \.self) { Text(localizedIssue($0, language: language)).font(.caption).foregroundStyle(.orange) }
@@ -183,9 +194,10 @@ private struct ProviderHeader: View {
             Image(nsImage: provider.markImage).renderingMode(.template)
                 .resizable().scaledToFit().foregroundStyle(accent)
                 .frame(width: 29, height: 29).background(accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 0) {
-                Text(provider.name).font(.system(size: 14, weight: .semibold))
-                Text(provider.endpointName).font(.system(size: 9)).foregroundStyle(.secondary)
+                Text(provider.name).scaledFont(14, relativeTo: .headline, weight: .semibold)
+                Text(provider.endpointName).scaledFont(9).foregroundStyle(.secondary)
             }
             Spacer()
             if let plan { Text(plan.capitalized).font(.caption).foregroundStyle(.secondary) }
@@ -193,7 +205,7 @@ private struct ProviderHeader: View {
                 ProgressView().controlSize(.mini)
                     .help(localized("集計中…", "Counting…", language: language))
             }
-            Text(periodTitle(period, language: language)).font(.system(size: 10)).foregroundStyle(.secondary)
+            Text(periodTitle(period, language: language)).scaledFont(10).foregroundStyle(.secondary)
         }
     }
 }
@@ -204,14 +216,14 @@ private struct LimitsHeader: View {
     var body: some View {
         HStack {
             Text(localized("サブスクリプション制限", "Subscription limits", language: language))
-                .font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
+                .scaledFont(10, weight: .medium).foregroundStyle(.secondary)
             Spacer()
             if let observedAt {
                 HStack(spacing: 3) {
                     Text(localized("取得", "Fetched", language: language))
                     Text(observedAt, style: .relative)
-                }.font(.system(size: 10)).foregroundStyle(.secondary)
-                    .help(localized("取得: \(observedAt.formatted())", "Fetched: \(observedAt.formatted())", language: language))
+                }.scaledFont(10).foregroundStyle(.secondary)
+                    .help(localized("取得: \(observedAt.formatted(.dateTime.year().month().day().hour().minute().locale(language.locale)))", "Fetched: \(observedAt.formatted(.dateTime.year().month().day().hour().minute().locale(language.locale)))", language: language))
             }
         }
     }
@@ -225,6 +237,7 @@ private struct TokenUsageSection: View {
     let pricingSource: URL?
     let pricingDate: String
     var body: some View {
+        let cost = snapshot.estimatedCost
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 0) {
                 TokenMetric(title: localized("入力トークン", "Input tokens", language: language), value: snapshot.tokens.input, color: accent)
@@ -235,19 +248,19 @@ private struct TokenUsageSection: View {
                 Text(localized("キャッシュ読込 \(compact(snapshot.tokens.cacheRead))", "Cache read \(compact(snapshot.tokens.cacheRead))", language: language))
                 Spacer()
                 Text(localized("書込 \(compact(snapshot.tokens.cacheWrite))", "write \(compact(snapshot.tokens.cacheWrite))", language: language))
-            }.font(.system(size: 10)).foregroundStyle(.secondary)
+            }.scaledFont(10).foregroundStyle(.secondary)
             HStack {
-                Text(localized("API換算 推定コスト", "Estimated API cost", language: language)).font(.system(size: 10)).foregroundStyle(.secondary)
+                Text(localized("API換算 推定コスト", "Estimated API cost", language: language)).scaledFont(10).foregroundStyle(.secondary)
                 Spacer()
-                Text(costText(snapshot.estimatedCost, language: language)).font(.system(size: 16, weight: .semibold, design: .rounded)).monospacedDigit()
+                Text(costText(cost, language: language)).scaledFont(16, relativeTo: .title3, weight: .semibold, design: .rounded).monospacedDigit()
             }.help(pricingAssumptions(language: language))
-            Text("\(snapshot.estimatedCost.amountUSD == nil ? localized("未計算", "Not priced", language: language) : localized("* 一部のみ", "* Partial", language: language)) · \(compact(snapshot.estimatedCost.unpricedTokens)) \(localized("tokensは単価未対応", "tokens not priced", language: language))")
-                .font(.system(size: 9)).foregroundStyle(.secondary)
-                .opacity(snapshot.estimatedCost.isPartial ? 1 : 0)
+            Text("\(cost.amountUSD == nil ? localized("未計算", "Not priced", language: language) : localized("* 一部のみ", "* Partial", language: language)) · \(compact(cost.unpricedTokens)) \(localized("tokensは単価未対応", "tokens not priced", language: language))")
+                .scaledFont(9).foregroundStyle(.secondary)
+                .opacity(cost.isPartial ? 1 : 0)
             UsageBreakdownTable(rows: snapshot.breakdown(by: grouping), grouping: grouping, language: language)
             if let pricingSource {
                 Link(localized("料金表 · \(pricingDate)確認", "Rates · verified \(pricingDate)", language: language), destination: pricingSource)
-                    .font(.system(size: 9))
+                    .scaledFont(9)
             }
         }
     }
@@ -256,6 +269,7 @@ private struct TokenUsageSection: View {
 private struct PendingUsageSection: View {
     let period: UsagePeriod
     let language: AppLanguage
+    @ScaledMetric(relativeTo: .body) private var height: CGFloat = 250
     var body: some View {
         VStack(spacing: 6) {
             ProgressView().controlSize(.small)
@@ -265,7 +279,7 @@ private struct PendingUsageSection: View {
                 .font(.caption).foregroundStyle(.secondary)
         }
         // Hold the token section's height so switching periods does not resize the window.
-        .frame(maxWidth: .infinity, minHeight: 250, alignment: .center)
+        .frame(maxWidth: .infinity, minHeight: height, alignment: .center)
     }
 }
 
@@ -300,17 +314,28 @@ private struct OpenCodeGoCard: View {
             if editing {
                 OpenCodeGoKeyEditor(store: store) { editing = false }
             } else if !store.openCodeGoKeyConfigured {
-                Text(localized("OpenCode GoのAPIキーを設定すると、5時間・週間・月間の利用状況を表示します。", "Set an OpenCode Go API key to show 5-hour, weekly, and monthly usage.", language: store.language))
-                    .font(.caption).foregroundStyle(.secondary)
-                Button(localized("APIキーを設定…", "Set API key…", language: store.language)) { editing = true }
-                    .controlSize(.small)
+                if store.openCodeGoCheckingCredential {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text(localized("APIキーを確認中…", "Checking for an API key…", language: store.language))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text(localized("OpenCode GoのAPIキーを設定すると、5時間・週間・月間の利用状況を表示します。", "Set an OpenCode Go API key to show 5-hour, weekly, and monthly usage.", language: store.language))
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button(localized("APIキーを設定…", "Set API key…", language: store.language)) { editing = true }
+                        .controlSize(.small)
+                }
             } else if let snapshot = snapshot {
                 if let limits = snapshot.limits, !limits.windows.isEmpty {
                     ForEach(limits.windows) { window in
-                        LimitRow(window: window, accent: accent, language: store.language)
+                        LimitRow(window: window, accent: accent, language: store.language, newestFetch: limits.observedAt)
                     }
-                } else if store.openCodeGoRefreshing || snapshot.issues.isEmpty {
+                } else if store.openCodeGoRefreshing {
                     HStack { ProgressView().controlSize(.small); Text(localized("制限を取得中…", "Loading limits…", language: store.language)).font(.caption).foregroundStyle(.secondary) }
+                } else if snapshot.issues.isEmpty {
+                    Text(localized("制限はまだ取得できていません。", "Limits have not been loaded yet.", language: store.language))
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 ForEach(snapshot.issues, id: \.self) { issue in
                     Text(localizedIssue(issue, language: store.language)).font(.caption).foregroundStyle(.orange)
@@ -325,10 +350,10 @@ private struct OpenCodeGoCard: View {
             if !editing {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(localized("トークンはこのMacのClaude Code・Codexログから、制限はOpenCode Goのアカウント全体から取得します。", "Tokens come from Claude Code and Codex logs on this Mac; limits are account-wide OpenCode Go values.", language: store.language))
-                        .font(.system(size: 9)).foregroundStyle(.secondary)
+                        .scaledFont(9).foregroundStyle(.secondary)
                     if let console = URL(string: "https://opencode.ai/console/go") {
                         Link(localized("Consoleで確認", "Open Console", language: store.language), destination: console)
-                            .font(.system(size: 9))
+                            .scaledFont(9)
                     }
                 }
             }
@@ -354,10 +379,11 @@ struct OpenCodeGoKeyEditor: View {
             Text(localized("現在: \(openCodeGoSourceTitle(store.openCodeGoKeySource, language: store.language))",
                            "Current: \(openCodeGoSourceTitle(store.openCodeGoKeySource, language: store.language))",
                            language: store.language))
-                .font(.system(size: 10)).foregroundStyle(.secondary)
+                .scaledFont(10).foregroundStyle(.secondary)
             SecureField("oc_sk_…", text: $draft)
                 .textFieldStyle(.roundedBorder)
                 .focused($keyFieldFocused)
+                .accessibilityLabel(localized("OpenCode GoのAPIキー", "OpenCode Go API key", language: store.language))
                 .onAppear { keyFieldFocused = true }
             if let saveError {
                 Text(saveError).font(.caption).foregroundStyle(.red)
@@ -401,40 +427,51 @@ private struct UsageBreakdownTable: View {
     let rows: [UsageBreakdown]
     let grouping: UsageGrouping
     let language: AppLanguage
+    // Columns and rows grow with the text size, so larger figures are not cut off.
+    @ScaledMetric(relativeTo: .caption2) private var tokenColumn: CGFloat = 40
+    @ScaledMetric(relativeTo: .caption2) private var costColumn: CGFloat = 64
+    @ScaledMetric(relativeTo: .caption2) private var rowHeight: CGFloat = 20
+    @ScaledMetric(relativeTo: .caption2) private var twoLineRowHeight: CGFloat = 30
+    private let rowSpacing: CGFloat = 4
+    /// Four one-line rows are visible; more scroll.
+    private var listHeight: CGFloat { 4 * rowHeight + 3 * rowSpacing }
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Text(groupingTitle(grouping, language: language)).frame(maxWidth: .infinity, alignment: .leading)
-                Text(localized("入力", "Input", language: language)).frame(width: 40, alignment: .trailing)
-                Text(localized("出力", "Output", language: language)).frame(width: 40, alignment: .trailing)
-                Text(localized("推定USD", "Est. USD", language: language)).frame(width: 64, alignment: .trailing)
-            }.font(.system(size: 10)).foregroundStyle(.secondary)
+                Text(localized("入力", "Input", language: language)).frame(width: tokenColumn, alignment: .trailing)
+                Text(localized("出力", "Output", language: language)).frame(width: tokenColumn, alignment: .trailing)
+                Text(localized("推定USD", "Est. USD", language: language)).frame(width: costColumn, alignment: .trailing)
+            }.scaledFont(10).foregroundStyle(.secondary)
             if rows.isEmpty {
                 Text(localized("この期間の利用はありません。", "No usage for this period.", language: language))
                     .font(.caption).foregroundStyle(.secondary)
-                    .frame(height: CGFloat(4 * 24 - 4), alignment: .topLeading)
+                    .frame(height: listHeight, alignment: .topLeading)
             } else {
                 ScrollView {
-                    VStack(spacing: 4) {
+                    // Only the rows in view are built: a long period can list hundreds of models.
+                    LazyVStack(spacing: rowSpacing) {
                         ForEach(rows) { row in
                             HStack(spacing: 6) {
                                 Text(title(row.id)).lineLimit(grouping == .toolAndModel ? 2 : 1)
                                     .truncationMode(.middle)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                Text(compact(row.tokens.input)).frame(width: 40, alignment: .trailing)
-                                Text(compact(row.tokens.output)).frame(width: 40, alignment: .trailing)
-                                Text(costText(row.cost, language: language)).frame(width: 64, alignment: .trailing)
+                                Text(compact(row.tokens.input)).frame(width: tokenColumn, alignment: .trailing)
+                                Text(compact(row.tokens.output)).frame(width: tokenColumn, alignment: .trailing)
+                                Text(costText(row.cost, language: language)).frame(width: costColumn, alignment: .trailing)
                             }
-                            .font(.system(size: 10)).monospacedDigit()
-                            .frame(height: grouping == .toolAndModel ? 30 : 20)
+                            .scaledFont(10).monospacedDigit()
+                            .frame(height: grouping == .toolAndModel ? twoLineRowHeight : rowHeight)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(accessibilityLabel(for: row))
                             .help(localized("\(title(row.id))\n入力: \(row.tokens.input.formatted()) · 出力: \(row.tokens.output.formatted())\nキャッシュ読込: \(row.tokens.cacheRead.formatted()) · 書込: \(row.tokens.cacheWrite.formatted())（うち1時間: \(row.tokens.cacheWrite1h.formatted())）\nAPI換算 推定コスト: \(costText(row.cost, language: language))\n単価未対応: \(row.cost.unpricedTokens.formatted()) tokens\n\(pricingAssumptions(language: language))", "\(title(row.id))\nInput: \(row.tokens.input.formatted()) · Output: \(row.tokens.output.formatted())\nCache read: \(row.tokens.cacheRead.formatted()) · write: \(row.tokens.cacheWrite.formatted()) (including one-hour: \(row.tokens.cacheWrite1h.formatted()))\nEstimated API cost: \(costText(row.cost, language: language))\nUnpriced: \(row.cost.unpricedTokens.formatted()) tokens\n\(pricingAssumptions(language: language))", language: language))
                         }
                     }
-                }.frame(height: CGFloat(4 * 24 - 4))
+                }.frame(height: listHeight)
             }
             Text(localized("ログに記録がない項目は「不明」です。", "Items missing from logs are marked Unknown.", language: language))
-                .font(.system(size: 9)).foregroundStyle(.secondary)
+                .scaledFont(9).foregroundStyle(.secondary)
                 .opacity(rows.contains(where: { row in
                     let needsModel = grouping == .model || grouping == .modelAndEffort || grouping == .toolAndModel
                     let needsEffort = grouping == .effort || grouping == .modelAndEffort
@@ -455,6 +492,13 @@ private struct UsageBreakdownTable: View {
         case .toolAndModel: "\(group.tool?.name ?? localized("不明", "Unknown", language: language))\n\(group.model ?? localized("不明", "Unknown", language: language))"
         }
     }
+
+    /// The mouse tooltip carries the full figures; VoiceOver needs them in the element's label.
+    private func accessibilityLabel(for row: UsageBreakdown) -> String {
+        localized("\(title(row.id))、入力 \(row.tokens.input.formatted()) トークン、出力 \(row.tokens.output.formatted()) トークン、推定コスト \(costText(row.cost, language: language))",
+                  "\(title(row.id)), input \(row.tokens.input.formatted()) tokens, output \(row.tokens.output.formatted()) tokens, estimated cost \(costText(row.cost, language: language))",
+                  language: language)
+    }
 }
 
 private struct TokenMetric: View {
@@ -463,10 +507,14 @@ private struct TokenMetric: View {
     let color: Color
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.system(size: 10)).foregroundStyle(.secondary)
-            Text(compact(value)).font(.system(size: 22, weight: .semibold, design: .rounded))
+            Text(title).scaledFont(10).foregroundStyle(.secondary)
+            Text(compact(value)).scaledFont(22, relativeTo: .title, weight: .semibold, design: .rounded)
                 .monospacedDigit().foregroundStyle(color)
-        }.help(value.formatted() + " tokens")
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(value.formatted())
+        .help(value.formatted() + " tokens")
     }
 }
 
@@ -474,6 +522,9 @@ private struct LimitRow: View {
     let window: LimitWindow
     let accent: Color
     let language: AppLanguage
+    /// The time in the section header. A window read earlier than that says so on its own row,
+    /// since the header's time does not describe it.
+    let newestFetch: Date
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
             let expired = window.expired(at: context.date)
@@ -487,7 +538,7 @@ private struct LimitRow: View {
                     Text(expired
                          ? localized("再取得待ち", "Waiting for refresh", language: language)
                          : localized("\(used)% 使用 · 残\(remaining)%", "\(used)% used · \(remaining)% left", language: language))
-                        .font(.system(size: 11, weight: .medium)).monospacedDigit().foregroundStyle(expired ? .secondary : color)
+                        .scaledFont(11, relativeTo: .subheadline, weight: .medium).monospacedDigit().foregroundStyle(expired ? .secondary : color)
                 }
                 GeometryReader { geometry in
                     Capsule().fill(color.opacity(0.12))
@@ -509,7 +560,18 @@ private struct LimitRow: View {
                              : localized("リセット \(resetText)", "Resets \(resetText)", language: language))
                         Spacer()
                         if !expired { Text(reset, style: .relative) }
-                    }.font(.system(size: 9)).foregroundStyle(.secondary)
+                    }.scaledFont(9).foregroundStyle(.secondary)
+                }
+                if let observed = window.observedAt, newestFetch.timeIntervalSince(observed) > 60 {
+                    HStack(spacing: 3) {
+                        Text(localized("この枠の取得", "This window fetched", language: language))
+                        Text(observed, style: .relative)
+                        Spacer()
+                    }
+                    .scaledFont(9).foregroundStyle(.secondary)
+                    .help(localized("取得: \(observed.formatted(.dateTime.year().month().day().hour().minute().locale(language.locale)))",
+                                    "Fetched: \(observed.formatted(.dateTime.year().month().day().hour().minute().locale(language.locale)))",
+                                    language: language))
                 }
             }
         }
@@ -530,7 +592,7 @@ private struct ResetCreditRow: View {
                     Text(localized("リセット権", "Banked resets", language: language)).font(.caption)
                     Spacer()
                     Text(localized("残り\(count)回", "\(count) left", language: language))
-                        .font(.system(size: 11, weight: .medium)).monospacedDigit()
+                        .scaledFont(11, relativeTo: .subheadline, weight: .medium).monospacedDigit()
                         .foregroundStyle(count == 0 ? .secondary : soon ? Color.orange : .primary)
                 }
                 if count > 0, let expiry {
@@ -538,7 +600,7 @@ private struct ResetCreditRow: View {
                         Text(localized("最短の期限 \(format(expiry))", "Next expires \(format(expiry))", language: language))
                         Spacer()
                         Text(expiry, style: .relative)
-                    }.font(.system(size: 9)).foregroundStyle(soon ? Color.orange : .secondary)
+                    }.scaledFont(9).foregroundStyle(soon ? Color.orange : .secondary)
                 }
             }
             .help(help(at: context.date))
@@ -555,8 +617,8 @@ private struct ResetCreditRow: View {
             guard let expiry = credit.expiresAt else { return title }
             return localized("\(title) · 期限 \(format(expiry))", "\(title) · expires \(format(expiry))", language: language)
         }
-        let fetched = localized("取得: \(credits.observedAt.formatted())。使用はChatGPT（Codex CLI）の/usageから行います。",
-                                "Fetched: \(credits.observedAt.formatted()). Redeem from /usage in the Codex CLI.", language: language)
+        let fetched = localized("取得: \(credits.observedAt.formatted(.dateTime.year().month().day().hour().minute().locale(language.locale)))。使用はChatGPT（Codex CLI）の/usageから行います。",
+                                "Fetched: \(credits.observedAt.formatted(.dateTime.year().month().day().hour().minute().locale(language.locale))). Redeem from /usage in the Codex CLI.", language: language)
         return (rows + [fetched]).joined(separator: "\n")
     }
 }
@@ -576,14 +638,45 @@ private func costText(_ cost: CostEstimate, language: AppLanguage) -> String {
     return cost.displayText
 }
 
-private func localizedIssue(_ issue: String, language: AppLanguage) -> String {
-    guard language == .english else { return issue }
-    return switch issue {
-    case "一部の利用ログを読み取れませんでした。": "Some usage logs could not be read."
-    case "一部のログにアクセスできません。": "Some logs could not be accessed."
-    case "一部のフォルダにアクセスできません。": "Some folders could not be accessed."
-    case "OpenCode GoのAPIキーが無効です。": "The OpenCode Go API key is invalid."
-    case "OpenCode Goの利用状況を取得できませんでした。": "OpenCode Go usage could not be retrieved."
-    default: issue
+private func localizedIssue(_ issue: UsageIssue, language: AppLanguage) -> String {
+    switch issue {
+    case .noUsageLogs(let providerName):
+        localized("利用ログがありません。\(providerName)を利用すると表示されます。",
+                  "No usage logs yet. They appear once you use \(providerName).", language: language)
+    case .unreadableLogFolder:
+        localized("利用ログのフォルダを読み取れません。", "The usage log folder could not be read.", language: language)
+    case .unreadableLogs:
+        localized("一部のログにアクセスできません。", "Some logs could not be accessed.", language: language)
+    case .unreadableFolders:
+        localized("一部のフォルダにアクセスできません。", "Some folders could not be accessed.", language: language)
+    case .malformedLogLines:
+        localized("一部の利用ログを読み取れませんでした。", "Some usage logs could not be read.", language: language)
+    case .openCodeGoInvalidKey:
+        localized("OpenCode GoのAPIキーが無効です。", "The OpenCode Go API key is invalid.", language: language)
+    case .openCodeGoUnavailable:
+        localized("OpenCode Goの利用状況を取得できませんでした。", "OpenCode Go usage could not be retrieved.", language: language)
+    }
+}
+
+/// A design size that grows and shrinks with the macOS text size, as the text styles do, while
+/// keeping the dashboard's compact sizes at the default setting.
+private struct ScaledFont: ViewModifier {
+    @ScaledMetric private var size: CGFloat
+    let weight: Font.Weight
+    let design: Font.Design
+    init(size: CGFloat, relativeTo style: Font.TextStyle, weight: Font.Weight, design: Font.Design) {
+        _size = ScaledMetric(wrappedValue: size, relativeTo: style)
+        self.weight = weight
+        self.design = design
+    }
+    func body(content: Content) -> some View {
+        content.font(.system(size: size, weight: weight, design: design))
+    }
+}
+
+extension View {
+    func scaledFont(_ size: CGFloat, relativeTo style: Font.TextStyle = .caption2,
+                    weight: Font.Weight = .regular, design: Font.Design = .default) -> some View {
+        modifier(ScaledFont(size: size, relativeTo: style, weight: weight, design: design))
     }
 }

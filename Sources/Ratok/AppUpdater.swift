@@ -11,14 +11,23 @@ final class AppUpdater: ObservableObject {
     @Published var automaticallyDownloadsUpdates = false {
         didSet { controller?.updater.automaticallyDownloadsUpdates = automaticallyDownloadsUpdates }
     }
-    let configurationMessage: String?
-    func configurationMessage(for language: AppLanguage) -> String? {
-        guard let configurationMessage else { return nil }
-        guard language == .english else { return configurationMessage }
-        if configurationMessage == "この起動方法では更新を利用できません" {
-            return "Updates are unavailable when launched this way."
+    private enum ConfigurationIssue {
+        case unavailableLaunchMode
+        case feedNotConfigured
+
+        func message(for language: AppLanguage) -> String {
+            switch (self, language) {
+            case (.unavailableLaunchMode, .japanese): "この起動方法では更新を利用できません"
+            case (.unavailableLaunchMode, .english): "Updates are unavailable when launched this way."
+            case (.feedNotConfigured, .japanese): "更新の配布先が未設定です"
+            case (.feedNotConfigured, .english): "Update feed is not configured."
+            }
         }
-        return "Update feed is not configured."
+    }
+
+    private let configurationIssue: ConfigurationIssue?
+    func configurationMessage(for language: AppLanguage) -> String? {
+        configurationIssue?.message(for: language)
     }
     var isConfigured: Bool { controller != nil }
     private let controller: SPUStandardUpdaterController?
@@ -27,7 +36,7 @@ final class AppUpdater: ObservableObject {
         let bundle = Bundle.main
         guard enabled, bundle.bundleURL.pathExtension == "app" else {
             controller = nil
-            configurationMessage = "この起動方法では更新を利用できません"
+            configurationIssue = .unavailableLaunchMode
             return
         }
         guard let feed = bundle.object(forInfoDictionaryKey: "SUFeedURL") as? String,
@@ -35,10 +44,10 @@ final class AppUpdater: ObservableObject {
               let key = bundle.object(forInfoDictionaryKey: "SUPublicEDKey") as? String,
               Data(base64Encoded: key)?.count == 32 else {
             controller = nil
-            configurationMessage = "更新の配布先が未設定です"
+            configurationIssue = .feedNotConfigured
             return
         }
-        configurationMessage = nil
+        configurationIssue = nil
         let controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
         self.controller = controller
         controller.startUpdater()

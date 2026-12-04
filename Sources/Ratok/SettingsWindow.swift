@@ -12,7 +12,7 @@ final class SettingsWindowController {
         if window == nil {
             let controller = NSHostingController(rootView: SettingsView(store: store, updates: updates))
             let window = NSWindow(contentViewController: controller)
-            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.isReleasedWhenClosed = false
             window.center()
             self.window = window
@@ -53,7 +53,7 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 12).padding(.bottom, 12)
         }
-        .frame(width: 520, height: 560)
+        .frame(minWidth: 520, idealWidth: 520, minHeight: 560, idealHeight: 560)
         .environment(\.locale, store.language.locale)
         .onChange(of: store.language) { SettingsWindowController.shared.updateTitle(language: store.language) }
     }
@@ -216,6 +216,12 @@ private struct ProviderSettingsView: View {
                            ? localized("解除", "Disconnect", language: language)
                            : localized("接続", "Connect", language: language), action: store.toggleBridge)
                 }
+                if store.bridgeInstalled {
+                    Text(localized("解除すると元のstatus lineに戻し、Ratokのラッパーとヘルパーも削除します。起動中のClaude Codeは、再起動するまでstatus lineを表示しません。",
+                                   "Disconnecting restores your previous status line and removes Ratok's wrapper and helper. Claude Code sessions already running show no status line until they restart.",
+                                   language: language))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if let error = store.error { Text(error).font(.caption).foregroundStyle(.red) }
             }
         case .openCodeGo:
@@ -236,7 +242,9 @@ private struct OpenCodeGoKeySettings: View {
             OpenCodeGoKeyEditor(store: store) { editing = false }
         } else {
             LabeledContent(localized("状態", "Status", language: language)) {
-                Text(openCodeGoSourceTitle(store.openCodeGoKeySource, language: language))
+                Text(store.openCodeGoCheckingCredential
+                     ? localized("確認中…", "Checking…", language: language)
+                     : openCodeGoSourceTitle(store.openCodeGoKeySource, language: language))
             }
             HStack {
                 Text(localized("キーはKeychainに保存し、使用率の取得にのみ使います。",
@@ -252,9 +260,4 @@ private struct OpenCodeGoKeySettings: View {
             }
         }
     }
-}
-
-extension Provider {
-    /// The order providers appear in the menu bar, the dashboard, and settings.
-    static let menuBarOrder: [Provider] = [.codex, .claude, .openCodeGo]
 }
