@@ -13,9 +13,6 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
-
 jobs:
   check:
     runs-on: macos-15
@@ -25,12 +22,24 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Select Xcode
+        # Xcode 26.2 when the image has it, otherwise the newest Xcode 26, so an image update does not break the build.
+        run: sh scripts/select-xcode.sh
       - name: Check and test
         run: sh scripts/check.sh
       - name: Verify app packaging
         run: |
           sh scripts/build-app.sh
           codesign --verify --deep --strict --verbose=2 dist/Ratok.app
-          test -s dist/Ratok.app/Contents/Resources/Ratok_Ratok.bundle/codex-mark.png
-          test -s dist/Ratok.app/Contents/Resources/Ratok_Ratok.bundle/claude-mark.png
-          test -s dist/Ratok.app/Contents/Resources/Ratok_Ratok.bundle/opencode-mark.png
+          # SwiftPM wraps resource bundles in Contents/Resources on macOS; find the marks so the
+          # check keeps working if that layout changes with the toolchain.
+          bundle=dist/Ratok.app/Contents/Resources/Ratok_Ratok.bundle
+          for name in codex-mark claude-mark opencode-mark; do
+            test -n "$(find "$bundle" -name "$name.png" -print -quit)"
+          done
+          # The status line runs a copy of the helper outside the bundle: it must start and capture there.
+          scratch=$(mktemp -d)
+          cp dist/Ratok.app/Contents/Helpers/RatokCLI "$scratch/RatokCLI"
+          printf '{"rate_limits":{"five_hour":{"used_percentage":12.5}}}' \
+            | "$scratch/RatokCLI" --capture-claude --support-directory "$scratch/support"
+          grep -q '"usedPercent":12.5' "$scratch/support/claude-limits.json"
