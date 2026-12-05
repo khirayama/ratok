@@ -28,15 +28,21 @@ public struct CostEstimate: Sendable, Equatable {
 public enum APIPricing {
     public static let verifiedOn = "2026-11-21"
     public static let goVerifiedOn = "2026-11-21"
+    public static let geminiVerifiedOn = "2026-12-05"
     public static let assumptions = "USD・API標準単価での換算額です。サブスクの請求額ではありません。短いコンテキストの通常料金を使用し、Fast/長文/地域指定の割増、Batch割引、ツール料金、税は含みません。クラウド経由のClaudeもAnthropic標準単価で換算します。Claudeのキャッシュ書込は1時間分をログから区別し、保持時間が未記録の分は5分単価で計算します。OpenCode Goは基本単価を使用し、時間帯による倍率と長文時の上書き単価は含みません。画像生成・音声など専用の利用内訳が必要なモデルは対象外です。単価は各エンドポイントの確認日時点で、アプリ更新時に更新します。"
     public static func verifiedOn(for provider: Provider) -> String {
-        provider == .openCodeGo ? goVerifiedOn : verifiedOn
+        switch provider {
+        case .openCodeGo: goVerifiedOn
+        case .antigravity: geminiVerifiedOn
+        case .codex, .claude: verifiedOn
+        }
     }
     public static func source(for provider: Provider) -> String {
         switch provider {
         case .codex: "https://developers.openai.com/api/docs/pricing"
         case .claude: "https://platform.claude.com/docs/en/about-claude/pricing"
         case .openCodeGo: "https://opencode.ai/v2/docs/console/go/"
+        case .antigravity: "https://ai.google.dev/gemini-api/docs/pricing"
         }
     }
 
@@ -177,7 +183,11 @@ public enum APIPricing {
         "claude-sonnet-4-6": Rates(input: 3, output: 15, read: 0.30, write: 3.75, write1h: 6),
         "claude-sonnet-4-5": Rates(input: 3, output: 15, read: 0.30, write: 3.75, write1h: 6),
         "claude-sonnet-4": Rates(input: 3, output: 15, read: 0.30, write: 3.75, write1h: 6),
-        "claude-3-5-haiku": Rates(input: 0.80, output: 4, read: 0.08, write: 1, write1h: 1.60)
+        "claude-3-5-haiku": Rates(input: 0.80, output: 4, read: 0.08, write: 1, write1h: 1.60),
+        "gemini-4-carbon": Rates(input: 4, output: 20, read: 0.20),
+        "gemini-4-argon": Rates(input: 4, output: 20, read: 0.20),
+        "gemini-4-neon": Rates(input: 3, output: 15, read: 0.15),
+        "gemini-4-hydrogen": Rates(input: 1.50, output: 7.50, read: 0.075)
     ]
 
     // OpenCode Go's own model catalog. These rates apply only to the OpenCode Go

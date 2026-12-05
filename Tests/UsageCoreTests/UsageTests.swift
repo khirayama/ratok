@@ -636,3 +636,65 @@ private actor ProgressRecorder {
     #expect(event.tokens == TokenUsage(input: 150, output: 50, cacheRead: 10, cacheWrite: 40))
     #expect(event.group.model == "claude-opus-5-5")
 }
+
+private func antigravity(step: Int, input: Int = 200, cacheRead: Int = 1_000, output: Int = 50,
+                         model: String? = "gemini-4-neon-high", at date: String = "2026-12-05T04:14:07Z") throws -> Data {
+    var object: [String: Any] = [
+        "step_index": step,
+        "source": "MODEL",
+        "type": "PLANNER_RESPONSE",
+        "status": "DONE",
+        "created_at": date,
+        "input_tokens": input,
+        "cache_read_tokens": cacheRead,
+        "output_tokens": output,
+    ]
+    object["model"] = model
+    return try line(object)
+}
+
+@Test func antigravityParsesTokensModelsAndEffortAndDeduplicatesSteps() throws {
+    var parsed = ParsedLog(sessionID: "conv-1")
+    // Earlier agy versions omitted token counts; those lines are ignored.
+    parsed.consume(try line(["step_index": 0, "type": "PLANNER_RESPONSE", "created_at": "2026-12-05T04:14:00Z"]),
+                   provider: .antigravity)
+    parsed.consume(try antigravity(step: 1, input: 200, cacheRead: 1_000, output: 50, model: "gemini-4-neon-high"),
+                   provider: .antigravity)
+    parsed.consume(try antigravity(step: 1, input: 200, cacheRead: 1_000, output: 80, model: "gemini-4-neon-high"),
+                   provider: .antigravity)
+    parsed.consume(try antigravity(step: 2, input: 100, cacheRead: 0, output: 20, model: "claude-opus-5-5-medium"),
+                   provider: .antigravity)
+    parsed.consume(try antigravity(step: 3, input: 50, cacheRead: 0, output: 10, model: "gemini-pro-orchestrator-neon"),
+                   provider: .antigravity)
+    #expect(parsed.events.count == 3)
+    let first = try #require(parsed.events["agy:conv-1:1"])
+    #expect(first.endpoint == .antigravity)
+    #expect(first.tokens == TokenUsage(input: 1_200, output: 80, cacheRead: 1_000))
+    #expect(first.tokens.uncachedInput == 200)
+    #expect(first.group == UsageGroup(model: "gemini-4-neon", effort: "high", tool: .antigravity))
+    #expect(parsed.events["agy:conv-1:2"]?.group == UsageGroup(model: "claude-opus-5-5", effort: "medium", tool: .antigravity))
+    #expect(parsed.events["agy:conv-1:3"]?.group == UsageGroup(model: "gemini-pro-orchestrator-neon", effort: nil, tool: .antigravity))
+}
+
+@Test func antigravityScannerReadsHiddenTranscriptsSkipsFullCopiesAndKeepsConversationsSeparate() async throws {
+    let root = try temporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    for id in ["conv-a", "conv-b"] {
+        let logs = root.appendingPathComponent("\(id)/.system_generated/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let record = try antigravity(step: 1, input: 300, cacheRead: 700, output: 50, model: "gemini-4-hydrogen-xhigh") + Data([10])
+        try record.write(to: logs.appendingPathComponent("transcript.jsonl"))
+        // The full transcript mirrors the same turns and must not be double-counted.
+        try record.write(to: logs.appendingPathComponent("transcript_full.jsonl"))
+        try Data("not json\n".utf8).write(to: logs.appendingPathComponent("other.jsonl"))
+    }
+    let snapshot = await UsageScanner().scan(
+        provider: .antigravity, root: root,
+        start: try #require(ParsedLog.date("2026-12-05T00:00:00Z")),
+        now: try #require(ParsedLog.date("2026-12-06T00:00:00Z")))
+    #expect(snapshot.endpoint == .antigravity)
+    #expect(snapshot.files == 2)
+    #expect(snapshot.issues.isEmpty)
+    #expect(snapshot.tokens == TokenUsage(input: 2_000, output: 100, cacheRead: 1_400))
+    #expect(snapshot.usageByGroup == [UsageGroup(model: "gemini-4-hydrogen", effort: "xhigh", tool: .antigravity): snapshot.tokens])
+}

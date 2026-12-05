@@ -15,13 +15,16 @@ private struct Harness {
 
     init() {
         logs.answers[today] = [.claude: [.claude: snapshot(.claude, input: 100, limits: limits)],
-                               .codex: [.codex: snapshot(.codex, input: 10)]]
+                               .codex: [.codex: snapshot(.codex, input: 10)],
+                               .antigravity: [.antigravity: snapshot(.antigravity, input: 25)]]
         logs.answers[week] = [.claude: [.claude: snapshot(.claude, input: 700, limits: limits)],
-                              .codex: [.codex: snapshot(.codex, input: 70)]]
+                              .codex: [.codex: snapshot(.codex, input: 70)],
+                              .antigravity: [.antigravity: snapshot(.antigravity, input: 175)]]
     }
 
-    func store(claudeAccount: LimitSnapshot? = nil) -> UsageStore {
-        UsageStore(dependencies: makeDependencies(logs: logs, now: now, claudeAccount: claudeAccount))
+    func store(claudeAccount: LimitSnapshot? = nil, antigravityAccount: LimitSnapshot? = nil) -> UsageStore {
+        UsageStore(dependencies: makeDependencies(logs: logs, now: now, claudeAccount: claudeAccount,
+                                                  antigravityAccount: antigravityAccount))
     }
 }
 
@@ -37,13 +40,14 @@ private struct Harness {
     // Limits stay on screen; token figures are unknown until the week is counted.
     #expect(store.snapshots[.claude]?.limits == harness.limits)
     #expect(store.snapshots[.claude]?.tokens.total == 0)
-    #expect(store.awaitingProviders == [.claude, .codex, .openCodeGo])
+    #expect(store.awaitingProviders == Set(Provider.allCases))
 
     await store.refresh()
     #expect(store.snapshots[.claude]?.tokens.input == 700)
     #expect(store.snapshots[.codex]?.tokens.input == 70)
+    #expect(store.snapshots[.antigravity]?.tokens.input == 175)
     #expect(store.awaitingProviders.isEmpty)
-    #expect(harness.logs.calls.suffix(2).allSatisfy { $0.start == harness.week })
+    #expect(harness.logs.calls.suffix(3).allSatisfy { $0.start == harness.week })
 }
 
 @MainActor
@@ -52,14 +56,14 @@ private struct Harness {
     let store = harness.store()
     harness.logs.holds = true
     let refresh = Task { await store.refresh() }
-    await waitUntil { harness.logs.heldCount == 2 }
+    await waitUntil { harness.logs.heldCount == 3 }
     store.period = .week
     harness.logs.holds = false
     harness.logs.release()
     await refresh.value
     // The figures counted for today never reach the screen; the week is counted instead.
     #expect(store.snapshots[.claude]?.tokens.input == 700)
-    #expect(harness.logs.calls.map(\.start) == [harness.today, harness.today, harness.week, harness.week])
+    #expect(harness.logs.calls.map(\.start) == [harness.today, harness.today, harness.today, harness.week, harness.week, harness.week])
 }
 
 @MainActor
@@ -69,7 +73,7 @@ private struct Harness {
     harness.logs.holds = true
     harness.logs.partial[.claude] = [.claude: snapshot(.claude, input: 42)]
     let refresh = Task { await store.refresh() }
-    await waitUntil { harness.logs.heldCount == 2 }
+    await waitUntil { harness.logs.heldCount == 3 }
     // Claude's partial figures are shown; ChatGPT is still waiting for its first figures.
     #expect(store.snapshots[.claude]?.tokens.input == 42)
     #expect(store.countingUsage)
@@ -90,7 +94,7 @@ private struct Harness {
     harness.logs.partial[.claude] = [.claude: snapshot(.claude, input: 1)]
     store.period = .week
     let refresh = Task { await store.refresh() }
-    await waitUntil { harness.logs.heldCount == 2 }
+    await waitUntil { harness.logs.heldCount == 3 }
     #expect(store.snapshots[.claude]?.tokens.input == 1)
     // Switching back invalidates the week's scan; its late figures must not be shown for today.
     store.period = .today
@@ -106,14 +110,16 @@ private struct Harness {
     let store = harness.store()
     await store.refresh()
     let before = harness.logs.calls.count
-    // OpenCode Go also counts from both logs, so both must be hidden for a log to be skipped.
+    // OpenCode Go also counts from Claude and Codex logs, so both must be hidden for a log to be skipped.
     store.updateSettings(for: .openCodeGo) { $0.visible = false }
     store.updateSettings(for: .codex) { $0.visible = false }
+    store.updateSettings(for: .antigravity) { $0.visible = false }
     await waitUntil { !store.refreshing && harness.logs.calls.count > before }
     await waitUntil { !store.refreshing }
     await store.refresh()
     #expect(harness.logs.calls.suffix(1).map(\.source) == [.claude])
     #expect(store.snapshots[.codex] == nil)
+    #expect(store.snapshots[.antigravity] == nil)
     #expect(store.visibleProviders == [.claude])
 }
 
@@ -133,6 +139,21 @@ private struct Harness {
     #expect(windows.map(\.id) == ["five_hour", "seven_day"])
     #expect(windows.first?.usedPercent == 55)
     #expect(store.menuBarValues(for: .claude) == ["45%"])
+}
+
+@MainActor
+@Test func antigravityAccountLimitsPopulateDashboardAndMenuBarFromGeminiPool() async {
+    let harness = Harness()
+    let account = LimitSnapshot(windows: [
+        LimitWindow(id: "gemini-5h", title: "Gemini · 5時間", usedPercent: 12, resetsAt: nil, observedAt: harness.now),
+        LimitWindow(id: "gemini-weekly", title: "Gemini · 週間", usedPercent: 4, resetsAt: nil, observedAt: harness.now),
+        LimitWindow(id: "3p-5h", title: "Claude & GPT · 5時間", usedPercent: 50, resetsAt: nil, observedAt: harness.now),
+    ], observedAt: harness.now)
+    let store = harness.store(antigravityAccount: account)
+    await store.refresh()
+    await waitUntil { store.snapshots[.antigravity]?.limits?.windows.count == 3 }
+    #expect(store.snapshots[.antigravity]?.limits?.windows.map(\.id) == ["gemini-5h", "gemini-weekly", "3p-5h"])
+    #expect(store.menuBarValues(for: .antigravity) == ["88%"])
 }
 
 @MainActor

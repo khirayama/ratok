@@ -65,6 +65,8 @@ struct ProviderSettings: Codable, Equatable {
         case .openCodeGo:
             settings.visible = flag("showOpenCodeGo") ?? true
             settings.showsName = flag("showOpenCodeGoNameInMenuBar") ?? true
+        case .antigravity:
+            break
         }
         if flag("showLimitsInMenuBar") == false {
             settings.limitWindows = []

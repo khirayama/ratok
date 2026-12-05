@@ -301,3 +301,26 @@ func openCodeGoDatedModelIDsUseTheBaseRate(model: String) {
     #expect(tool.id == UsageGroup(tool: .claudeCode))
     #expect(abs(try #require(tool.cost.amountUSD) - 0.753) < 0.000001)
 }
+
+@Test(arguments: [
+    ("gemini-4-carbon", 24.20),
+    ("gemini-4-argon", 24.20),
+    ("gemini-4-neon", 18.15),
+    ("gemini-4-hydrogen", 9.075),
+])
+func gemini4ModelsUsePublishedStandardRatesIncludingCacheReads(model: String, expectedUSD: Double) throws {
+    // 2M input (1M uncached + 1M cached reads) and 1M output.
+    let tokens = TokenUsage(input: 2_000_000, output: 1_000_000, cacheRead: 1_000_000)
+    let estimate = APIPricing.estimate(model: model, tokens: tokens, endpoint: .antigravity)
+    #expect(abs(try #require(estimate.amountUSD) - expectedUSD) < 0.000001)
+    #expect(!estimate.isPartial)
+}
+
+@Test func antigravityPricesClaudeModelsAndLeavesOrchestratorsUnpriced() throws {
+    let tokens = TokenUsage(input: 2_000_000, output: 1_000_000, cacheRead: 1_000_000)
+    let claude = APIPricing.estimate(model: "claude-opus-5-5", tokens: tokens, endpoint: .antigravity)
+    #expect(abs(try #require(claude.amountUSD) - 24.20) < 0.000001)
+    let orchestrator = APIPricing.estimate(model: "gemini-pro-orchestrator-neon", tokens: tokens, endpoint: .antigravity)
+    #expect(orchestrator.amountUSD == nil)
+    #expect(orchestrator.unpricedTokens == tokens.total)
+}

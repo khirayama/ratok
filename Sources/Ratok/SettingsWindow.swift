@@ -187,6 +187,9 @@ private struct ProviderSettingsView: View {
         case .openCodeGo:
             return multiple + localized("APIキーが見つかるまでメニューバーには表示されません。",
                                         " OpenCode Go stays out of the menu bar until an API key is found.", language: language)
+        case .antigravity:
+            return multiple + localized("メニューバーにはGemini枠を表示します。",
+                                        " The menu bar shows the Gemini pool.", language: language)
         }
     }
 
@@ -227,6 +230,13 @@ private struct ProviderSettingsView: View {
         case .openCodeGo:
             Section(localized("APIキー", "API key", language: language)) {
                 OpenCodeGoKeySettings(store: store)
+            }
+        case .antigravity:
+            Section(localized("データ", "Data", language: language)) {
+                Text(localized("トークンは~/.gemini/antigravity-cli/brainのログから、制限はagy CLIから取得します。設定は不要です。",
+                               "Tokens come from logs in ~/.gemini/antigravity-cli/brain; limits come from the agy CLI. No setup needed.",
+                               language: language))
+                    .font(.callout).foregroundStyle(.secondary)
             }
         }
     }

@@ -1,13 +1,14 @@
 import Foundation
 
 public enum Provider: String, CaseIterable, Sendable, Identifiable {
-    case codex, claude, openCodeGo = "opencode-go"
+    case codex, claude, openCodeGo = "opencode-go", antigravity
     public var id: String { rawValue }
     public var name: String {
         switch self {
         case .codex: "ChatGPT"
         case .claude: "Claude"
         case .openCodeGo: "OpenCode Go"
+        case .antigravity: "Gemini"
         }
     }
     public var endpointName: String {
@@ -15,25 +16,27 @@ public enum Provider: String, CaseIterable, Sendable, Identifiable {
         case .codex: "OpenAI API"
         case .claude: "Anthropic API"
         case .openCodeGo: "OpenCode Go API"
+        case .antigravity: "Antigravity"
         }
     }
 }
 
 public extension Provider {
     /// The order providers appear in the menu bar, the dashboard, and settings.
-    static let menuBarOrder: [Provider] = [.codex, .claude, .openCodeGo]
+    static let menuBarOrder: [Provider] = [.codex, .claude, .openCodeGo, .antigravity]
     /// Providers whose usage and limits are read from local logs. OpenCode Go's token figures
-    /// are also counted from both of these logs.
-    static let logSources: [Provider] = [.claude, .codex]
+    /// are also counted from both the Claude and Codex logs.
+    static let logSources: [Provider] = [.claude, .codex, .antigravity]
 }
 
 public enum Tool: String, CaseIterable, Sendable, Identifiable {
-    case claudeCode = "claude-code", codex
+    case claudeCode = "claude-code", codex, antigravity
     public var id: String { rawValue }
     public var name: String {
         switch self {
         case .claudeCode: "Claude Code"
         case .codex: "Codex"
+        case .antigravity: "Antigravity"
         }
     }
 }
@@ -163,10 +166,10 @@ public enum LimitWindowKind: String, CaseIterable, Codable, Sendable, Identifiab
         let periodTitles = Self.allCases.map(\.title)
         switch self {
         case .fiveHour:
-            return ["five_hour", "5h"].contains(window.id)
+            return ["five_hour", "5h", "gemini-5h"].contains(window.id)
                 || (window.id == "primary" && !periodTitles.contains(window.title))
         case .weekly:
-            return ["seven_day", "weekly", "7d"].contains(window.id)
+            return ["seven_day", "weekly", "7d", "gemini-weekly"].contains(window.id)
                 || (window.id == "secondary" && !periodTitles.contains(window.title))
         case .monthly:
             return window.id == "monthly"
@@ -220,7 +223,9 @@ public struct LimitSnapshot: Codable, Sendable, Equatable {
                   previous.observedAt ?? older.observedAt > window.observedAt ?? newer.observedAt else { return window }
             return previous
         } + olderWindows.filter { !known.contains($0.id) }
-        let main: (LimitWindow) -> Bool = { $0.id == "primary" || $0.id == "secondary" }
+        let main: (LimitWindow) -> Bool = {
+            $0.id == "primary" || $0.id == "secondary" || $0.id == "gemini-5h" || $0.id == "gemini-weekly"
+        }
         return LimitSnapshot(windows: all.filter(main) + all.filter { !main($0) },
                              observedAt: newer.observedAt, plan: newer.plan ?? older.plan)
     }
@@ -366,5 +371,9 @@ public enum UsagePaths {
     public static var codex: URL {
         ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
             ?? home.appendingPathComponent(".codex", isDirectory: true)
+    }
+    public static var antigravity: URL {
+        ProcessInfo.processInfo.environment["ANTIGRAVITY_CLI_DIR"].map { URL(fileURLWithPath: $0) }
+            ?? home.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
     }
 }

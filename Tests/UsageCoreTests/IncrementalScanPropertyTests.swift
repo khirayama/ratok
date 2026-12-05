@@ -60,7 +60,13 @@ private struct Writer {
     }
 
     mutating func line() -> Data {
-        var line = provider == .claude ? claudeLine() : codexLine()
+        var line: Data
+        switch provider {
+        case .claude: line = claudeLine()
+        case .codex: line = codexLine()
+        case .antigravity: line = antigravityLine()
+        case .openCodeGo: line = Data()
+        }
         line.append(10)
         return line
     }
@@ -121,6 +127,35 @@ private struct Writer {
         }
     }
 
+    private mutating func antigravityLine() -> Data {
+        switch Int.random(in: 0..<10, using: &rng) {
+        case 0:
+            return json(["step_index": Int.random(in: 0..<6, using: &rng), "type": "GENERIC",
+                         "created_at": timestamp(), "content": padding()])
+        case 1:
+            return Data("{\"type\":\"PLANNER_RESPONSE\",\"input_tokens\":".utf8)
+        case 2:
+            return json(["step_index": Int.random(in: 0..<6, using: &rng), "type": "PLANNER_RESPONSE",
+                         "created_at": timestamp(), "content": padding()])
+        default:
+            let models: [String?] = ["gemini-4-neon-high", "gemini-4-hydrogen-xhigh", "claude-opus-5-5-medium",
+                                     "gemini-pro-orchestrator-neon", nil]
+            var object: [String: Any] = [
+                "step_index": Int.random(in: 0..<6, using: &rng),
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": timestamp(),
+                "input_tokens": Int.random(in: 0...5_000, using: &rng),
+                "cache_read_tokens": Int.random(in: 0...9_000, using: &rng),
+                "output_tokens": Int.random(in: 0...5_000, using: &rng),
+                "content": padding(),
+            ]
+            object["model"] = models.randomElement(using: &rng)!
+            return json(object)
+        }
+    }
+
     mutating func stream(lines: Int) -> LogStream {
         var stream = LogStream()
         for _ in 0..<lines { stream.bytes.append(line()) }
@@ -158,7 +193,9 @@ private func counterexample(seed: UInt64, provider: Provider, mutations: Mutatio
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("ratok-property-\(UUID())")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
-    let names = ["a.jsonl", "b.jsonl"]
+    let names = provider == .antigravity
+        ? ["a/.system_generated/logs/transcript.jsonl", "b/.system_generated/logs/transcript.jsonl"]
+        : ["a.jsonl", "b.jsonl"]
     var streams = [writer.stream(lines: 8), writer.stream(lines: 8)]
     // A short retention, so dropped events and full re-reads happen within a few generated steps.
     let retention: TimeInterval = 2 * 86_400, pruneInterval: TimeInterval = 3 * 3_600
@@ -169,7 +206,11 @@ private func counterexample(seed: UInt64, provider: Provider, mutations: Mutatio
     var clock: TimeInterval = 0
     var trace: [String] = []
 
-    for name in names { FileManager.default.createFile(atPath: root.appendingPathComponent(name).path, contents: Data()) }
+    for name in names {
+        let url = root.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: url.path, contents: Data())
+    }
     // Period histories need more scans: a file has to leave a period that was counted before.
     for _ in 0..<Int.random(in: periods ? 8...20 : 4...14, using: &rng) {
         let index = Int.random(in: 0..<names.count, using: &rng)
@@ -244,7 +285,7 @@ private func counterexample(seed: UInt64, provider: Provider, mutations: Mutatio
 private let runs = Int(ProcessInfo.processInfo.environment["RATOK_PROPERTY_RUNS"] ?? "") ?? 150
 private let firstSeed = UInt64(ProcessInfo.processInfo.environment["RATOK_PROPERTY_SEED"] ?? "") ?? 1
 
-@Test(arguments: [Provider.claude, .codex])
+@Test(arguments: [Provider.claude, .codex, .antigravity])
 func incrementalScansMatchAFreshScanForAppendsAndReplacements(provider: Provider) async throws {
     for seed in firstSeed..<(firstSeed + UInt64(runs)) {
         if let failure = try await counterexample(seed: seed, provider: provider, mutations: .appendOnly) {
@@ -257,7 +298,7 @@ func incrementalScansMatchAFreshScanForAppendsAndReplacements(provider: Provider
 /// A file truncated and rewritten in place keeps its inode and can grow past the last read
 /// offset; the scanner must notice that the old events are stale, including when the rewrite
 /// kept the file's first lines.
-@Test(arguments: [Provider.claude, .codex])
+@Test(arguments: [Provider.claude, .codex, .antigravity])
 func incrementalScansMatchAFreshScanForInPlaceRewrites(provider: Provider) async throws {
     for seed in firstSeed..<(firstSeed + UInt64(runs)) {
         if let failure = try await counterexample(seed: seed, provider: provider, mutations: .withInPlaceRewrite) {
@@ -270,7 +311,7 @@ func incrementalScansMatchAFreshScanForInPlaceRewrites(provider: Provider) async
 /// Scans move the clock forward and switch between period starts while the scanner drops events
 /// past a short retention and forgets files that aged out of every period; a scan that reaches
 /// further back than what was kept must read those files again.
-@Test(arguments: [Provider.claude, .codex])
+@Test(arguments: [Provider.claude, .codex, .antigravity])
 func incrementalScansMatchAFreshScanAcrossPeriodsAndRetention(provider: Provider) async throws {
     for seed in firstSeed..<(firstSeed + UInt64(runs)) {
         if let failure = try await counterexample(seed: seed, provider: provider, mutations: .withPeriodsAndRetention) {

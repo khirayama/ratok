@@ -51,3 +51,19 @@ private let weekly = LimitWindow(id: "secondary", title: "週間", usedPercent: 
     #expect(counted.values(for: .codex) == ["1K"])
     #expect(counted.help(for: .codex) == "ChatGPT: Today 1,000 tokens (input 500 · output 500, excluding cache)")
 }
+
+@MainActor
+@Test func antigravityMenuBarShowsGeminiPoolWithLocalizedTitle() {
+    var settings = ProviderSettings()
+    settings.limitWindows = [.fiveHour, .weekly]
+    let limits = LimitSnapshot(windows: [
+        LimitWindow(id: "gemini-5h", title: "Gemini · 5時間", usedPercent: 6, resetsAt: now.addingTimeInterval(600)),
+        LimitWindow(id: "gemini-weekly", title: "Gemini · 週間", usedPercent: 2, resetsAt: now.addingTimeInterval(86_400)),
+        LimitWindow(id: "3p-5h", title: "Claude & GPT · 5時間", usedPercent: 50, resetsAt: now.addingTimeInterval(600)),
+    ], observedAt: now)
+    let english = MenuBarFormatter(language: .english, percentageMode: .remaining, showsPercentSign: true,
+                                   includesCache: false, period: .today, now: now,
+                                   settings: [.antigravity: settings], limits: [.antigravity: limits], usage: [:])
+    #expect(english.values(for: .antigravity) == ["94/98%"])
+    #expect(english.help(for: .antigravity) == "Gemini: Gemini · 5-hour remaining 94%\nGemini: Gemini · Weekly remaining 98%")
+}

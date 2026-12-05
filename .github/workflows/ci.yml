@@ -34,7 +34,7 @@ jobs:
           # SwiftPM wraps resource bundles in Contents/Resources on macOS; find the marks so the
           # check keeps working if that layout changes with the toolchain.
           bundle=dist/Ratok.app/Contents/Resources/Ratok_Ratok.bundle
-          for name in codex-mark claude-mark opencode-mark; do
+          for name in codex-mark claude-mark opencode-mark antigravity-mark; do
             test -n "$(find "$bundle" -name "$name.png" -print -quit)"
           done
           # The status line runs a copy of the helper outside the bundle: it must start and capture there.

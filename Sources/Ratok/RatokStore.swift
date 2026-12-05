@@ -66,7 +66,7 @@ final class UsageStore {
             scanGeneration += 1
             snapshots = snapshots.mapValues { $0.keepingLimits() }
             liveScans = [:]
-            awaitingProviders = [.claude, .codex, .openCodeGo]
+            awaitingProviders = Set(Provider.allCases)
             countingUsage = false
         }
     }
@@ -90,6 +90,8 @@ final class UsageStore {
     @ObservationIgnored private var codexAccountLimits: LimitSnapshot?
     @ObservationIgnored private var claudeAccountLimits: LimitSnapshot?
     @ObservationIgnored private var claudeAccountRequestedAt: Date?
+    @ObservationIgnored private var antigravityAccountLimits: LimitSnapshot?
+    @ObservationIgnored private var antigravityAccountRequestedAt: Date?
     @ObservationIgnored private var openCodeGoKey: String?
     @ObservationIgnored private var openCodeGoLastSnapshot: UsageSnapshot?
     @ObservationIgnored private var openCodeGoRequestedAt: Date?
@@ -243,10 +245,17 @@ final class UsageStore {
         }
     }
 
-    /// Whether a log tree has to be read: its own provider is visible, or OpenCode Go is, because
-    /// OpenCode Go's token figures are counted from both the Claude Code and Codex logs.
+    /// Whether a log tree has to be read: its own provider is visible, or OpenCode Go is for
+    /// Claude and Codex, because OpenCode Go's token figures are counted from both of those logs.
     private func needsLogScan(_ source: Provider, in settings: [Provider: ProviderSettings]) -> Bool {
-        settings[source]?.visible == true || settings[.openCodeGo]?.visible == true
+        switch source {
+        case .claude, .codex:
+            settings[source]?.visible == true || settings[.openCodeGo]?.visible == true
+        case .antigravity:
+            settings[.antigravity]?.visible == true
+        case .openCodeGo:
+            false
+        }
     }
 
     private func needsLogScan(_ source: Provider) -> Bool {
@@ -265,10 +274,11 @@ final class UsageStore {
         defer { refreshing = false }
         var force = manual
         while true {
-            // Hidden providers need neither a network call nor an app-server launch.
+            // Hidden providers need neither a network call nor a CLI/app-server launch.
             if isVisible(.codex) { refreshCodexAccount(force: force) }
             if isVisible(.claude) { refreshClaudeAccount(force: force) }
             if isVisible(.openCodeGo) { refreshOpenCodeGo(force: force) }
+            if isVisible(.antigravity) { refreshAntigravityAccount(force: force) }
             let selectedPeriod = period
             let selectedMenuBarPeriod = menuBarScanPeriod
             let now = dependencies.now()
@@ -321,9 +331,10 @@ final class UsageStore {
         }
         async let claude = scanLogSource(.claude, start: start, now: now, progress: progress(for: .claude))
         async let codex = scanLogSource(.codex, start: start, now: now, progress: progress(for: .codex))
-        let (claudeSnapshots, codexSnapshots) = await (claude, codex)
+        async let antigravity = scanLogSource(.antigravity, start: start, now: now, progress: progress(for: .antigravity))
+        let (claudeSnapshots, codexSnapshots, antigravitySnapshots) = await (claude, codex, antigravity)
         var merged: [Provider: UsageSnapshot] = [:]
-        for snapshots in [claudeSnapshots, codexSnapshots] {
+        for snapshots in [claudeSnapshots, codexSnapshots, antigravitySnapshots] {
             for (endpoint, snapshot) in snapshots {
                 merged[endpoint] = merged[endpoint]?.merging(snapshot) ?? snapshot
             }
@@ -361,14 +372,17 @@ final class UsageStore {
         applyOpenCodeGoLimits(to: &snapshots)
         Self.merge(codexAccountLimits, into: &snapshots, for: .codex)
         Self.merge(claudeAccountLimits, into: &snapshots, for: .claude)
+        Self.merge(antigravityAccountLimits, into: &snapshots, for: .antigravity)
     }
 
     /// Rollouts record only the pool a session used, so pools such as Luna Reserve come from the app
     /// server; the status line only reports while Claude Code responds, so resets in between come
-    /// from the account. Both are merged onto the figures the log scan produced.
+    /// from the account; Antigravity limits come from `agy usage`. All are merged onto the figures
+    /// the log scan produced.
     private func mergeAccountLimits() {
         Self.merge(codexAccountLimits, into: &snapshots, for: .codex)
         Self.merge(claudeAccountLimits, into: &snapshots, for: .claude)
+        Self.merge(antigravityAccountLimits, into: &snapshots, for: .antigravity)
     }
 
     private static func merge(_ limits: LimitSnapshot?, into snapshots: inout [Provider: UsageSnapshot],
@@ -386,6 +400,18 @@ final class UsageStore {
         Task {
             guard let limits = await dependencies.readClaudeAccount() else { return }
             claudeAccountLimits = limits
+            mergeAccountLimits()
+        }
+    }
+
+    private func refreshAntigravityAccount(force: Bool) {
+        // Read every 5 minutes; a failed read keeps the last known value until the next one.
+        let now = dependencies.now()
+        if let last = antigravityAccountRequestedAt, now.timeIntervalSince(last) < (force ? 10 : 300) { return }
+        antigravityAccountRequestedAt = now
+        Task {
+            guard let limits = await dependencies.readAntigravityAccount() else { return }
+            antigravityAccountLimits = limits
             mergeAccountLimits()
         }
     }

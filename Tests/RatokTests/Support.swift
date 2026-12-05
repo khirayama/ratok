@@ -35,12 +35,14 @@ final class FakeLogs {
 @MainActor
 func makeDependencies(logs: FakeLogs, now: Date,
                       claudeAccount: LimitSnapshot? = nil, codexAccount: LimitSnapshot? = nil,
+                      antigravityAccount: LimitSnapshot? = nil,
                       language: AppLanguage = .english) -> UsageDependencies {
     UsageDependencies(
         now: { now },
         scanLogs: { await logs.scan($0, $1, $2, $3) },
         readClaudeAccount: { claudeAccount },
         readCodexAccount: { CodexAccountRead(resetCredits: .unavailable, limits: codexAccount) },
+        readAntigravityAccount: { antigravityAccount },
         readOpenCodeGo: { _ in .failed },
         detectOpenCodeGoCredential: { nil },
         saveOpenCodeGoKey: { _ in },

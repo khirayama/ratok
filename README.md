@@ -1,6 +1,6 @@
 # Ratok
 
-ChatGPT・Claude・OpenCode Goの使用状況をメニューバーから確認するmacOSアプリです。SwiftUI製で、自動更新にはSparkle 2を使用しています。macOS 14以降、ビルドにはSwift 6.2以降が必要です。
+ChatGPT・Claude・OpenCode Go・Gemini（Antigravity CLI）の使用状況をメニューバーから確認するmacOSアプリです。SwiftUI製で、自動更新にはSparkle 2を使用しています。macOS 14以降、ビルドにはSwift 6.2以降が必要です。
 
 ![Ratokの使用状況ダッシュボード](docs/screenshots/dashboard.png)
 
@@ -8,7 +8,7 @@ ChatGPT・Claude・OpenCode Goの使用状況をメニューバーから確認�
 
 ## 特長
 
-- メニューバーにChatGPT・Claude・OpenCode Goそれぞれのアイコンと残量を表示（既定は5時間枠。未提供なら週間枠）。クリックでスクロール不要の詳細を開く
+- メニューバーにChatGPT・Claude・OpenCode Go・Gemini（Antigravity）それぞれのアイコンと残量を表示（既定は5時間枠。未提供なら週間枠）。クリックでスクロール不要の詳細を開く（4プロバイダー同時表示時は2×2グリッドで配置）
 - 歯車メニューの「設定…」（⌘,）で設定ウインドウを開く。開いたまま複数の項目を変更でき、メニューバーの見た目をプレビューで確認できる。設定ウインドウが前面のときも⌘,・⌘W・⌘Qが効く
 - 表示言語は日本語と英語。初回起動時はmacOSの優先言語に合わせる（日本語以外は英語）。以前のバージョンから更新した場合は、これまでどおり日本語のまま
 - ダッシュボードの文字・表の列幅・行高はmacOSの文字サイズ設定に連動する
@@ -16,20 +16,20 @@ ChatGPT・Claude・OpenCode Goの使用状況をメニューバーから確認�
 - OpenCode Goはトークン・コスト・モデル内訳と、5時間・週間・月間のアカウント全体の使用率を表示。Claude Code / Codex経由の利用も含む
 - メニューバーの推定コストとトークン量はキャッシュを除く入力＋出力（オプションでキャッシュ込み）。期間は今日／7日間／30日間／今月から選択。残量／使用量の切り替え、割合の%記号の有無と合わせて「一般」タブで全プロバイダー共通に設定
 - 入力・出力トークン数、キャッシュ読込・書込を今日／7日間／30日間／今月で集計
-- トークンはエンドポイント単位（Anthropic API / OpenAI API / OpenCode Go）で集計。Claude CodeやCodex経由でも、実際にリクエストした先へ振り分け
+- トークンはエンドポイント単位（Anthropic API / OpenAI API / OpenCode Go / Antigravity）で集計。Claude CodeやCodex経由でも、実際にリクエストした先へ振り分け
 - モデル別・effort別・モデル×effort・ツール別・ツール×モデルのトークン内訳を切り替え。行にカーソルを合わせるとキャッシュの内訳も表示
 - トークン利用量をAPI標準単価へ換算した推定コスト（USD）を全体と内訳に表示
 - サブスクリプション制限の使用率、リセット時刻、取得データの古さを表示。枠ごとに最後に取得した値を採り、見出しより古い枠には行ごとに取得時刻を表示
 - ChatGPT（Codex CLI）のリセット権（banked reset）の残り回数と最短の期限を表示。期限まで3日を切ると色で知らせる。Claudeは確認ページへのリンクを表示
 - 30秒ごとにローカルログの変更分を読み込む
-- Codex CLIを起動していなくても、5分ごとに制限を取得してリセットを反映
+- Codex CLI・Antigravity CLI（`agy`）を起動していなくても、5分ごとに制限を取得してリセットを反映
 - Claude Codeの既存status lineを保持する接続・解除
 
 ## ライセンス
 
 Ratokのソースコードは[Apache License 2.0](LICENSE)で公開しています。個人・企業で利用、改変、再配布できます。特許ライセンスを含む条件はライセンス本文を参照してください。
 
-OpenAI、Anthropic、OpenCodeのマークは各社の商標です。画像の出典とライセンスは[アイコンの帰属情報](Sources/Ratok/Resources/ATTRIBUTION.md)を参照してください。
+OpenAI、Anthropic、OpenCode、Googleのマークは各社の商標です。画像の出典とライセンスは[アイコンの帰属情報](Sources/Ratok/Resources/ATTRIBUTION.md)を参照してください。
 
 ## 起動
 
@@ -71,16 +71,18 @@ OpenCode GoのAPIは、5時間（`rolling`）・週間（`weekly`）・月間（
 | ChatGPTのリセット権（Codex CLI） | `codex app-server`の`account/rateLimits/read` | 未使用のリセット権の回数と期限。制限と同じ応答から5分ごと、および手動更新時に取得 |
 | OpenCode Goのトークン | 上記Claude Code / Codexのログ | Anthropic形式以外のClaude Codeメッセージと、`model_provider=opencode-go`のCodex利用を統合。ツール別・ツール×モデルで内訳を表示 |
 | OpenCode Goの制限 | `https://opencode.ai/inference/go/v1/usage` | 5時間・週間・月間の使用率とリセット時刻。APIキーはKeychainまたは環境・設定ファイルから取得 |
+| Gemini（Antigravity CLI）のトークン | `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` | `PLANNER_RESPONSE`の非キャッシュ入力・キャッシュ読込・出力を集計（`transcript_full.jsonl`は除外）。モデルID末尾のeffort（`-low`／`-medium`／`-high`／`-xhigh`／`-max`）を分離 |
+| Gemini（Antigravity CLI）の制限 | `agy usage --json` | Gemini枠とClaude & GPT枠の5時間・週間使用率とリセット時刻を5分ごと、および手動更新時に取得。メニューバーにはGemini枠を表示 |
 
 Codexのデータ構造: [OpenAI Codex protocol](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs)
 
 Codexのリセット権と、利用中でない枠（Luna Reserveなど）の制限はログに記録されないため、Codex CLIのapp serverをログインシェル経由で短時間起動して読み取ります。認証はCodex CLIが行います。取得に失敗した場合（未インストール、未ログイン、オフライン）は直前の値を保持して5分後に再試行し、一度も取得できていなければ表示しません。Ratokは認証トークンを読まず、リセット権を使用することもありません。Claude Codeのリセット権は、status lineなど公式の取得手段がないため、[claude.aiの使用状況ページ](https://claude.ai/settings/usage)へのリンクのみ表示します。
 
-内訳は合計と同じ期間・重複排除を使い、入力＋出力が多い順に表示します。Codexは`turn_context`の`model`／`effort`を次のターンまで適用し、セッション途中の切り替えも反映します。Claude Codeはassistantの`message.model`と`perTurnEffort`（未記録なら`effort`）を使います。記録がない項目は「不明」に含め、現在の設定から過去の値を推測しません。
+内訳は合計と同じ期間・重複排除を使い、入力＋出力が多い順に表示します。Codexは`turn_context`の`model`／`effort`を次のターンまで適用し、セッション途中の切り替えも反映します。Claude Codeはassistantの`message.model`と`perTurnEffort`（未記録なら`effort`）を使います。Antigravity CLI（`agy`）は`PLANNER_RESPONSE`の`model`末尾のeffortサフィックスを分離して記録します。記録がない項目は「不明」に含め、現在の設定から過去の値を推測しません。
 
 推定コストは`（非キャッシュ入力×入力単価＋出力×出力単価＋キャッシュ読込×読込単価＋キャッシュ書込×書込単価）÷1,000,000`で計算します。キャッシュを通常入力と二重計上せず、Claudeの1時間書込は`usage.cache_creation.ephemeral_1h_input_tokens`で区別します。保持時間が未記録の書込は5分単価で換算します。effort別は各モデルで計算してから合算し、effortによる独自の倍率は掛けません。
 
-2026-11-21確認の[OpenAI API料金](https://developers.openai.com/api/docs/pricing)・[Claude API料金](https://platform.claude.com/docs/en/about-claude/pricing)と、2026-11-21確認のOpenCode Goモデル単価（`https://opencode.ai/inference/go/v1/models`）をアプリ内に保持し、アプリ更新時に更新します。対応モデルは以下の通りです。いずれも日時付きIDに対応します。
+2026-11-21確認の[OpenAI API料金](https://developers.openai.com/api/docs/pricing)・[Claude API料金](https://platform.claude.com/docs/en/about-claude/pricing)と、2026-11-21確認のOpenCode Goモデル単価（`https://opencode.ai/inference/go/v1/models`）、2026-12-05確認の[Gemini API料金](https://ai.google.dev/gemini-api/docs/pricing)をアプリ内に保持し、アプリ更新時に更新します。対応モデルは以下の通りです。いずれも日時付きIDに対応します。
 
 - GPT-6.2 Astra／Sol／Astra for Law、GPT-6.1 Sol／Terra、GPT-6 Sol／Luna／Cyber／Astra／Astra for Law／Rosalind、GPT-5.6 Sol／Terra／Luna／Cyber、GPT-5.5 Cyber／Cyber Preview。
 - GPT-5.5、GPT-5.4、GPT-5.2、GPT-5.1、GPT-5と、公式単価のあるPro／mini／nano／Codex／chat-latest版。GPT-5.3はCodex／chat-latest版、GPT-5.1 Codexはmax／mini版も対応。
@@ -89,6 +91,7 @@ Codexのリセット権と、利用中でない枠（Luna Reserveなど）の制
 - o3／o4-mini Deep Research、computer-use-preview、GPT-4o／mini Search Preview、GPT-5 Search API、GPT-Rosalind Research／Discovery。Rosalindは公開されたAPI標準単価で換算し、公式の課金開始日は2026-10-05です。
 - text-embedding-3-small／large、text-embedding-ada-002、omni-moderation-latest。公式に無料のモデルは$0.00と表示。
 - Claude Fable 5.2／5.1／5、Mythos 5.2／5.1／5／Preview、Opus 5.5／5／4.8／4.7／4.6／4.5／4.1／4、Sonnet 5.5／5／4.6／4.5／4、Haiku 5.5／4.5／3.5。
+- Gemini 4 Carbon／Argon／Neon／Hydrogen（Antigravity経由のClaudeモデルもAnthropic API標準単価で換算）。
 
 `gpt-5.6`はSol、[Daybreak Blue](https://developers.openai.com/api/docs/models/gpt-daybreak-blue-latest)はGPT-5.6 Sol、[Daybreak Red](https://developers.openai.com/api/docs/models/gpt-daybreak-red-latest)はGPT-5.6 Cyberの公式別名として換算します。別名の対象も上記の確認日時点で固定しています。独立したキャッシュ単価がないモデルは通常入力単価で換算します。
 
@@ -102,9 +105,9 @@ Claudeは[公式のモデルID形式](https://platform.claude.com/docs/en/about-
 
 キャッシュは入力の内数、Codexの推論トークンは出力の内数です。サブスクリプションの使用率は取得値をそのまま表示し、トークン数から推測しません。Codexの追加枠やLuna Reserveは、ログまたはCodex CLIのapp serverから取得できた場合に表示し、新しい方の取得値を使います。APIキーで利用している場合など、制限情報が提供されない環境は未取得として表示します。リセット時刻を過ぎた取得値は「再取得待ち」になり、0%へ推測で更新しません。
 
-`CLAUDE_CONFIG_DIR`／`CODEX_HOME`／`RATOK_SUPPORT_DIR`がアプリの環境に存在する場合はカスタムパスを利用します。Finderから起動したアプリにはシェルの環境変数が引き継がれない場合があります。
+`CLAUDE_CONFIG_DIR`／`CODEX_HOME`／`ANTIGRAVITY_CLI_DIR`／`RATOK_SUPPORT_DIR`がアプリの環境に存在する場合はカスタムパスを利用します。Finderから起動したアプリにはシェルの環境変数が引き継がれない場合があります。
 
-トークン利用量の集計はローカルで完結します。制限情報はCodex CLIのapp server、Claude Codeの認証情報を利用したAnthropicの使用状況エンドポイント、OpenCode GoのAPIキーを利用したOpenCodeの使用状況エンドポイントからも取得します。Claudeの認証トークンはKeychain（未取得時はClaudeの認証ファイル）から、OpenCode GoのAPIキーはRatokが保存したKeychainまたは環境・設定ファイルから読み取り、HTTPSで固定のエンドポイントだけに送信します。HTTPリダイレクトは拒否し、レスポンス・Cookie・認証情報を共有キャッシュへ保存しません。Ratok自身が取得した認証情報を平文ファイルへ書き出しません。連携解除用に、元のstatus lineコマンドを含むラッパーとバックアップを権限0700／0600で保存します。OpenCode GoのAPIキーは、ユーザーが登録した場合のみKeychainへ保存します。
+トークン利用量の集計はローカルで完結します。制限情報はCodex CLIのapp server、Antigravity CLI（`agy usage --json`）、Claude Codeの認証情報を利用したAnthropicの使用状況エンドポイント、OpenCode GoのAPIキーを利用したOpenCodeの使用状況エンドポイントからも取得します。Claudeの認証トークンはKeychain（未取得時はClaudeの認証ファイル）から、OpenCode GoのAPIキーはRatokが保存したKeychainまたは環境・設定ファイルから読み取り、HTTPSで固定のエンドポイントだけに送信します。HTTPリダイレクトは拒否し、レスポンス・Cookie・認証情報を共有キャッシュへ保存しません。Ratok自身が取得した認証情報を平文ファイルへ書き出しません。連携解除用に、元のstatus lineコマンドを含むラッパーとバックアップを権限0700／0600で保存します。OpenCode GoのAPIキーは、ユーザーが登録した場合のみKeychainへ保存します。
 
 自動更新を有効にしたビルドでは、Sparkleが更新フィードと更新ファイルをHTTPSで取得します。会話内容は集計時にローカルで読み込み、メモリに保持するのはトークン数・日時・重複排除ID・モデル・effort・制限情報と、書き換え検出用の各ログ先頭・読み取り位置直前の最大512バイトだけです。32日より前のイベントは破棄し、その前から更新されていないログは読み取り状態ごと手放します。期間の合計は変更されたログの分だけ更新します。読み取り途中の未完了行は一時的に最大16 MiB保持します。連携用ディレクトリと実行ファイルは権限`0700`、制限情報・status lineのバックアップ・更新したClaude設定は`0600`で保存します。大きな期間の初回集計は時間がかかりますが、UIは操作できます。
 

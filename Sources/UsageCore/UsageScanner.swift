@@ -183,7 +183,7 @@ public actor UsageScanner {
             await progress?([provider: empty])
             return [provider: empty]
         }
-        guard let listing = logFiles(under: root) else {
+        guard let listing = logFiles(under: root, provider: provider) else {
             empty.issues = [.unreadableLogFolder]
             await progress?([provider: empty])
             return [provider: empty]
@@ -340,7 +340,7 @@ public actor UsageScanner {
                 let (pruneInterval, scanStart) = (self.pruneInterval, start)
                 DispatchQueue.concurrentPerform(iterations: chunks.count) { position in
                     results.buffer[position] = Self.scanChunk(chunks[position], cache: cachedChunks[position],
-                                                              provider: provider, start: scanStart, now: now,
+                                                              root: root, provider: provider, start: scanStart, now: now,
                                                               horizon: horizon, pruneInterval: pruneInterval)
                 }
                 for part in results.buffer {
@@ -416,6 +416,7 @@ public actor UsageScanner {
     private nonisolated static func scanChunk(
         _ candidates: [(url: URL, modified: Date)],
         cache: [String: CachedFile],
+        root: URL,
         provider: Provider,
         start: Date,
         now: Date,
@@ -435,12 +436,13 @@ public actor UsageScanner {
                 }
                 let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
                 let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+                let sessionID = Self.sessionID(for: url, root: root, provider: provider)
                 let cached = cache[url.path]
-                var entry = cached ?? CachedFile(parsed: ParsedLog(sessionID: url.lastPathComponent))
+                var entry = cached ?? CachedFile(parsed: ParsedLog(sessionID: sessionID))
                 if size < entry.offset || entry.inode != inode || (size == entry.offset && candidate.modified != entry.modified)
                     // Events this period needs were dropped; only a full read brings them back.
                     || entry.parsed.prunedBefore > start {
-                    entry = CachedFile(parsed: ParsedLog(sessionID: url.lastPathComponent))
+                    entry = CachedFile(parsed: ParsedLog(sessionID: sessionID))
                 }
                 let revision = entry.parsed.revision
                 if size > entry.offset {
@@ -499,7 +501,7 @@ public actor UsageScanner {
             try file.seek(toOffset: entry.offset - UInt64(entry.tail.count))
             rewritten = try file.read(upToCount: entry.tail.count) != entry.tail
         }
-        if rewritten { entry = CachedFile(parsed: ParsedLog(sessionID: url.lastPathComponent)) }
+        if rewritten { entry = CachedFile(parsed: ParsedLog(sessionID: entry.parsed.sessionID)) }
         entry.prefix = prefix
         try file.seek(toOffset: entry.offset)
         while let chunk = try file.read(upToCount: 262_144), !chunk.isEmpty {
@@ -533,15 +535,31 @@ public actor UsageScanner {
         }
     }
 
+    /// Every Antigravity transcript is named `transcript.jsonl`, so the conversation's relative path
+    /// distinguishes steps across conversations.
+    private nonisolated static func sessionID(for url: URL, root: URL, provider: Provider) -> String {
+        guard provider == .antigravity else { return url.lastPathComponent }
+        let prefix = root.standardizedFileURL.path + "/"
+        let path = url.standardizedFileURL.path
+        return path.hasPrefix(prefix) ? String(path.dropFirst(prefix.count)) : path
+    }
+
     /// NSEnumerator cannot be iterated from async code, and a scan needs its file list up front anyway.
-    private func logFiles(under root: URL) -> (urls: [URL], enumerationFailed: Bool)? {
+    private func logFiles(under root: URL, provider: Provider) -> (urls: [URL], enumerationFailed: Bool)? {
         var failed = false
+        // Antigravity stores transcripts inside hidden `.system_generated/logs/` directories.
+        let options: FileManager.DirectoryEnumerationOptions = provider == .antigravity ? [] : [.skipsHiddenFiles]
         guard let enumerator = FileManager.default.enumerator(
             at: root, includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles], errorHandler: { _, _ in failed = true; return true }) else { return nil }
+            options: options, errorHandler: { _, _ in failed = true; return true }) else { return nil }
         var urls: [URL] = []
-        for case let url as URL in enumerator where url.pathExtension == "jsonl" {
-            urls.append(url)
+        for case let url as URL in enumerator {
+            if provider == .antigravity {
+                // Skip `transcript_full.jsonl` (same turns with full content) and unrelated files.
+                if url.lastPathComponent == "transcript.jsonl" { urls.append(url) }
+            } else if url.pathExtension == "jsonl" {
+                urls.append(url)
+            }
         }
         return (urls, failed)
     }

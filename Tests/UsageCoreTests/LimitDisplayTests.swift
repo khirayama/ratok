@@ -349,8 +349,31 @@ func codexResetCreditsClassifyOtherMessages(_ line: String, _ expected: ResetCre
     let claude = try #require(ClaudeAccount.limits(fromResponse: Data(#"{"five_hour":{"utilization":10},"extra_usage":{"is_enabled":true,"utilization":3}}"#.utf8), now: now))
     let go = try #require(OpenCodeGoAccount.limits(fromResponse: Data(#"{"usage":{"rolling":{"percent":1},"monthly":{"percent":2}}}"#.utf8), now: now))
     let codex = try #require(CodexAppServer.limits(fromResponse: Data(#"{"id":2,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":13}}}}"#.utf8), id: 2, now: now))
-    for limits in [claude, go, codex] {
+    let agy = try #require(AntigravityAccount.limits(fromResponse: Data(#"{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.9,"reset_time":"2026-12-05T09:12:41Z"}]}]}}}"#.utf8), now: now))
+    for limits in [claude, go, codex, agy] {
         #expect(!limits.windows.isEmpty)
         #expect(limits.windows.allSatisfy { $0.observedAt == now })
     }
+}
+
+@Test func antigravityLimitsParsePoolsOrderWindowsAndIgnoreEpochReset() throws {
+    let now = try #require(ParsedLog.date("2026-12-05T05:00:00Z"))
+    let body = #"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.8,"reset_time":"2026-12-05T09:00:00Z"}]},{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.98,"reset_time":"2026-12-12T04:12:41Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.94,"reset_time":"2026-12-05T09:12:41Z"}]}]}}}"#
+    let limits = try #require(AntigravityAccount.limits(fromResponse: Data(body.utf8), now: now))
+    #expect(limits.windows.map(\.id) == ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"])
+    #expect(limits.windows.map(\.title) == ["Gemini · 5時間", "Gemini · 週間", "Claude & GPT · 5時間", "Claude & GPT · 週間"])
+    #expect(abs(limits.windows[0].usedPercent - 6) < 0.0001)
+    #expect(abs(limits.windows[1].usedPercent - 2) < 0.0001)
+    #expect(abs(limits.windows[2].usedPercent - 20) < 0.0001)
+    #expect(limits.windows[3].usedPercent == 0)
+    // Unix epoch 0 means the quota window has not started yet and must not show as expired.
+    #expect(limits.windows[3].resetsAt == nil)
+    #expect(!limits.windows[3].expired(at: now))
+    // Menu bar selections match the primary Gemini pool and ignore the third-party pool.
+    #expect(limits.menuBarWindows(for: [.fiveHour, .weekly]).map { $0?.id } == ["gemini-5h", "gemini-weekly"])
+    #expect(LimitWindowKind.allCases.allSatisfy { !$0.matches(limits.windows[2]) && !$0.matches(limits.windows[3]) })
+    // Login-shell startup chatter ahead of the JSON payload is tolerated.
+    let prefixed = Data(("Welcome\n" + body + "\n").utf8)
+    #expect(AntigravityAccount.limits(fromResponse: prefixed, now: now)?.windows.map(\.id) == limits.windows.map(\.id))
+    #expect(AntigravityAccount.limits(fromResponse: Data("not json".utf8), now: now) == nil)
 }

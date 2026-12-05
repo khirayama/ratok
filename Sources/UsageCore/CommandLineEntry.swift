@@ -48,9 +48,13 @@ public enum RatokCommandLine {
         let scanner = UsageScanner()
         var combined: [Provider: UsageSnapshot] = [:]
         for logProvider in Provider.logSources {
-            let root = logProvider == .claude
-                ? UsagePaths.claude.appendingPathComponent("projects")
-                : UsagePaths.codex.appendingPathComponent("sessions")
+            let root: URL
+            switch logProvider {
+            case .claude: root = UsagePaths.claude.appendingPathComponent("projects")
+            case .codex: root = UsagePaths.codex.appendingPathComponent("sessions")
+            case .antigravity: root = UsagePaths.antigravity.appendingPathComponent("brain")
+            case .openCodeGo: continue
+            }
             let snapshots = await scanner.scanByEndpoint(
                 provider: logProvider, root: root, start: UsagePeriod.today.start(now: Date()),
                 bridge: logProvider == .claude ? UsagePaths.claudeLimits : nil)
@@ -58,7 +62,7 @@ public enum RatokCommandLine {
                 combined[endpoint] = combined[endpoint]?.merging(snapshot) ?? snapshot
             }
         }
-        for endpoint in [Provider.claude, .codex, .openCodeGo] {
+        for endpoint in [Provider.claude, .codex, .openCodeGo, .antigravity] {
             guard let snapshot = combined[endpoint] else { continue }
             let cost = snapshot.estimatedCost
             let usd = cost.amountUSD.map { String(format: "%.6f", $0) } ?? "unavailable"
@@ -66,6 +70,8 @@ public enum RatokCommandLine {
         }
         let account = await ClaudeAccount.readLimits()
         print("Claude account limits: " + (account?.windows.map { "\($0.id)=\($0.usedPercent)%" }.joined(separator: " ") ?? "unavailable"))
+        let antigravity = await Task.detached { AntigravityAccount.readLimits() }.value
+        print("Antigravity limits: " + (antigravity?.windows.map { "\($0.id)=\($0.usedPercent)%" }.joined(separator: " ") ?? "unavailable"))
         if let key = OpenCodeGoCredentials.detect()?.key {
             switch await OpenCodeGoAccount.readLimits(key: key) {
             case .available(let limits):

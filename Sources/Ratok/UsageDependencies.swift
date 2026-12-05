@@ -11,6 +11,7 @@ struct UsageDependencies {
                    _ progress: (@Sendable ([Provider: UsageSnapshot]) async -> Void)?) async -> [Provider: UsageSnapshot]
     var readClaudeAccount: () async -> LimitSnapshot?
     var readCodexAccount: () async -> CodexAccountRead
+    var readAntigravityAccount: () async -> LimitSnapshot?
     var readOpenCodeGo: (_ key: String) async -> OpenCodeGoRead
     var detectOpenCodeGoCredential: () async -> OpenCodeGoCredential?
     var saveOpenCodeGoKey: (_ key: String) throws -> Void
@@ -28,21 +29,32 @@ struct UsageDependencies {
 
 extension UsageDependencies {
     static var live: UsageDependencies {
-        // Separate scanners so the Claude and ChatGPT logs are counted at the same time.
-        let claudeScanner = UsageScanner(), codexScanner = UsageScanner()
+        // Separate scanners so Claude, ChatGPT, and Antigravity logs are counted at the same time.
+        let claudeScanner = UsageScanner(), codexScanner = UsageScanner(), antigravityScanner = UsageScanner()
         return UsageDependencies(
             now: Date.init,
             scanLogs: { source, start, now, progress in
-                let claude = source == .claude
-                let root = claude ? UsagePaths.claude.appendingPathComponent("projects")
-                    : UsagePaths.codex.appendingPathComponent("sessions")
-                return await (claude ? claudeScanner : codexScanner).scanByEndpoint(
-                    provider: source, root: root, start: start, now: now,
-                    bridge: claude ? UsagePaths.claudeLimits : nil, progress: progress)
+                switch source {
+                case .claude:
+                    return await claudeScanner.scanByEndpoint(
+                        provider: .claude, root: UsagePaths.claude.appendingPathComponent("projects"),
+                        start: start, now: now, bridge: UsagePaths.claudeLimits, progress: progress)
+                case .codex:
+                    return await codexScanner.scanByEndpoint(
+                        provider: .codex, root: UsagePaths.codex.appendingPathComponent("sessions"),
+                        start: start, now: now, progress: progress)
+                case .antigravity:
+                    return await antigravityScanner.scanByEndpoint(
+                        provider: .antigravity, root: UsagePaths.antigravity.appendingPathComponent("brain"),
+                        start: start, now: now, progress: progress)
+                case .openCodeGo:
+                    return [:]
+                }
             },
             readClaudeAccount: { await ClaudeAccount.readLimits() },
-            // The app server and the Keychain helper block while they run, so they stay off the main actor.
+            // The app server, agy CLI, and Keychain helper block while they run, so they stay off the main actor.
             readCodexAccount: { await Task.detached { CodexAppServer.readAccount() }.value },
+            readAntigravityAccount: { await Task.detached { AntigravityAccount.readLimits() }.value },
             readOpenCodeGo: { await OpenCodeGoAccount.readLimits(key: $0) },
             detectOpenCodeGoCredential: { await Task.detached { OpenCodeGoCredentials.detect() }.value },
             saveOpenCodeGoKey: { try OpenCodeGoCredentials.saveToKeychain($0) },

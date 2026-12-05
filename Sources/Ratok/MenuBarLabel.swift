@@ -20,6 +20,7 @@ extension Provider {
         case .claude: "claude-mark"
         case .codex: "codex-mark"
         case .openCodeGo: "opencode-mark"
+        case .antigravity: "antigravity-mark"
         }
     }
     var markImage: NSImage {
@@ -36,6 +37,7 @@ extension Provider {
         case .claude: "CC"
         case .codex: "GPT"
         case .openCodeGo: "Go"
+        case .antigravity: "AGY"
         }
     }
 }

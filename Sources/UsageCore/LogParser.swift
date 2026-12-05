@@ -56,7 +56,9 @@ struct ParsedLog: Sendable {
         prunedBefore = horizon
         for (key, event) in events where event.date < horizon {
             events.removeValue(forKey: key)
-            if event.group.tool == .claudeCode { prunedKeys.insert(key.hashValue) }
+            if event.group.tool == .claudeCode || event.group.tool == .antigravity {
+                prunedKeys.insert(key.hashValue)
+            }
         }
     }
 
@@ -64,6 +66,7 @@ struct ParsedLog: Sendable {
     private static let codexMarker = Data("\"token_count\"".utf8)
     private static let sessionMetaMarker = Data("\"session_meta\"".utf8)
     private static let turnContextMarker = Data("\"turn_context\"".utf8)
+    private static let antigravityMarker = Data("\"PLANNER_RESPONSE\"".utf8)
 
     /// Checked on the raw bytes before a line is copied out of the read buffer: Codex rollouts hold
     /// gigabytes of conversation content, and only a few lines in each file carry usage.
@@ -74,6 +77,8 @@ struct ParsedLog: Sendable {
         case .codex:
             return contains(base, count, "\"token_count\"") || contains(base, count, "\"session_meta\"")
                 || contains(base, count, "\"turn_context\"")
+        case .antigravity:
+            return contains(base, count, "\"PLANNER_RESPONSE\"")
         case .openCodeGo:
             return false
         }
@@ -86,10 +91,20 @@ struct ParsedLog: Sendable {
 
     mutating func consume(_ line: Data, provider: Provider) {
         // Skip conversation content before deserializing large JSON messages.
-        let marker = provider == .codex ? Self.codexMarker : Self.claudeMarker
-        let context = provider == .codex && (line.range(of: Self.sessionMetaMarker) != nil
-            || line.range(of: Self.turnContextMarker) != nil)
-        guard context || line.range(of: marker) != nil else { return }
+        let relevant: Bool
+        switch provider {
+        case .claude:
+            relevant = line.range(of: Self.claudeMarker) != nil
+        case .codex:
+            relevant = line.range(of: Self.codexMarker) != nil
+                || line.range(of: Self.sessionMetaMarker) != nil
+                || line.range(of: Self.turnContextMarker) != nil
+        case .antigravity:
+            relevant = line.range(of: Self.antigravityMarker) != nil
+        case .openCodeGo:
+            return
+        }
+        guard relevant else { return }
         guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
             malformedLines += 1; return
         }
@@ -106,10 +121,13 @@ struct ParsedLog: Sendable {
                 return
             }
         }
+        if provider == .antigravity {
+            consumeAntigravity(object)
+            return
+        }
         guard let timestamp = object["timestamp"] as? String, let date = Self.date(timestamp) else { return }
         switch provider {
-        case .openCodeGo:
-            // OpenCode Go usage comes from its account API, not from these log files.
+        case .openCodeGo, .antigravity:
             return
         case .claude:
             guard object["type"] as? String == "assistant",
@@ -165,6 +183,42 @@ struct ParsedLog: Sendable {
     static func codexTokens(_ value: [String: Any]) -> TokenUsage {
         TokenUsage(input: integer(value, "input_tokens"), output: integer(value, "output_tokens"),
                    cacheRead: integer(value, "cached_input_tokens"), cacheWrite: integer(value, "cache_write_input_tokens"))
+    }
+
+    private mutating func consumeAntigravity(_ object: [String: Any]) {
+        guard object["type"] as? String == "PLANNER_RESPONSE",
+              let createdAt = object["created_at"] as? String,
+              let date = Self.date(createdAt) else { return }
+        let uncachedInput = Self.integer(object, "input_tokens")
+        let cacheRead = Self.integer(object, "cache_read_tokens")
+        let cacheWrite = Self.integer(object, "cache_write_tokens")
+        let output = Self.integer(object, "output_tokens")
+        let tokens = TokenUsage(input: TokenUsage.sum(TokenUsage.sum(uncachedInput, cacheRead), cacheWrite),
+                                output: output, cacheRead: cacheRead, cacheWrite: cacheWrite)
+        guard tokens.total > 0 else { return }
+        let step = (object["step_index"] as? NSNumber)?.intValue
+        let key = "agy:\(sessionID):\(step.map(String.init) ?? createdAt)"
+        guard !prunedKeys.contains(key.hashValue) else { return }
+        let (model, effort) = Self.parseAntigravityModel(Self.metadata(object, "model"),
+                                                         explicitEffort: Self.metadata(object, "effort"))
+        let group = UsageGroup(model: model, effort: effort, tool: .antigravity)
+        let event = UsageEvent(id: key, date: date, tokens: tokens, group: group, endpoint: .antigravity)
+        events[key] = events[key].map { $0.combined(with: event) } ?? event
+        revision += 1
+    }
+
+    /// Antigravity encodes the effort level on the model ID, such as `gemini-4-neon-high` or
+    /// `claude-opus-5-5-medium`. Splitting it keeps the model and effort breakdowns accurate
+    /// and matches the base model against published API rates.
+    static func parseAntigravityModel(_ model: String?, explicitEffort: String? = nil) -> (model: String?, effort: String?) {
+        guard let model else { return (nil, explicitEffort) }
+        for suffix in ["xhigh", "medium", "high", "low", "max"] {
+            let tag = "-\(suffix)"
+            if model.hasSuffix(tag), model.count > tag.count {
+                return (String(model.dropLast(tag.count)), explicitEffort ?? suffix)
+            }
+        }
+        return (model, explicitEffort)
     }
 
     /// Anthropic returns message IDs such as `msg_01XFDUDYJgAACzvnptvVoYEL`: `msg_` followed by

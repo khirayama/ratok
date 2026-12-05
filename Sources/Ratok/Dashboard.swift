@@ -11,13 +11,21 @@ struct Dashboard: View {
     @State private var editingOpenCodeGoKey = false
     /// One card's share of the width; it grows with the text size so figures and labels still fit.
     @ScaledMetric(relativeTo: .body) private var columnWidth: CGFloat = 330
-    private var dashboardWidth: CGFloat { columnWidth * (store.visibleProviders.count >= 3 ? 3 : 2) }
+    /// Up to three providers stay in one row; four or more wrap into a two-column grid.
+    private var dashboardWidth: CGFloat { columnWidth * (store.visibleProviders.count == 3 ? 3 : 2) }
+    private var providerRows: [[Provider]] {
+        let providers = store.visibleProviders
+        guard providers.count >= 4 else { return providers.isEmpty ? [] : [providers] }
+        return stride(from: 0, to: providers.count, by: 2).map {
+            Array(providers[$0..<min($0 + 2, providers.count)])
+        }
+    }
     var body: some View {
         VStack(spacing: 10) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Ratok").scaledFont(18, relativeTo: .title2, weight: .semibold, design: .rounded)
-                    Text(localized("ChatGPT・Claude・OpenCode Goの使用状況", "ChatGPT, Claude, and OpenCode Go usage", language: store.language)).font(.caption).foregroundStyle(.secondary)
+                    Text(localized("ChatGPT・Claude・OpenCode Go・Geminiの使用状況", "ChatGPT, Claude, OpenCode Go, and Gemini usage", language: store.language)).font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button { Task { await store.refresh(manual: true) } } label: {
@@ -36,18 +44,22 @@ struct Dashboard: View {
                 }.pickerStyle(.segmented)
             }
             if !store.visibleProviders.isEmpty {
-                HStack(alignment: .top, spacing: 10) {
-                    ForEach(store.visibleProviders) { provider in
-                        if provider == .openCodeGo {
-                            OpenCodeGoCard(store: store, editing: $editingOpenCodeGoKey,
-                                           period: store.period, grouping: store.grouping)
-                        } else {
-                            ProviderCard(provider: provider, snapshot: store.snapshots[provider],
-                                         awaitingUsage: store.awaitingProviders.contains(provider),
-                                         liveUsage: store.countingUsage,
-                                         period: store.period, grouping: store.grouping, language: store.language, bridgeInstalled: store.bridgeInstalled,
-                                         resetCredits: provider == .codex ? store.codexResetCredits : nil,
-                                         connect: store.toggleBridge)
+                VStack(spacing: 10) {
+                    ForEach(Array(providerRows.enumerated()), id: \.offset) { _, row in
+                        HStack(alignment: .top, spacing: 10) {
+                            ForEach(row) { provider in
+                                if provider == .openCodeGo {
+                                    OpenCodeGoCard(store: store, editing: $editingOpenCodeGoKey,
+                                                   period: store.period, grouping: store.grouping)
+                                } else {
+                                    ProviderCard(provider: provider, snapshot: store.snapshots[provider],
+                                                 awaitingUsage: store.awaitingProviders.contains(provider),
+                                                 liveUsage: store.countingUsage,
+                                                 period: store.period, grouping: store.grouping, language: store.language, bridgeInstalled: store.bridgeInstalled,
+                                                 resetCredits: provider == .codex ? store.codexResetCredits : nil,
+                                                 connect: store.toggleBridge)
+                                }
+                            }
                         }
                     }
                 }
@@ -62,7 +74,7 @@ struct Dashboard: View {
                 .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 20)
             }
             if let error = store.error { Text(error).font(.caption).foregroundStyle(.red) }
-            Text(localized("トークンはこのMacのログから集計（入力はキャッシュ込み）。Claude・ChatGPTの制限はアカウント全体の最終取得値、OpenCode Goはアカウント全体の使用率をAPIから取得します。", "Tokens are counted from logs on this Mac (input includes cache). Claude and ChatGPT limits show the latest account-wide values; OpenCode Go reads account-wide usage from its API.", language: store.language))
+            Text(localized("トークンはこのMacのログから集計（入力はキャッシュ込み）。Claude・ChatGPT・Geminiの制限はアカウント全体の最終取得値、OpenCode GoはAPIから取得します。", "Tokens are counted from logs on this Mac (input includes cache). Claude, ChatGPT, and Gemini limits show the latest account-wide values; OpenCode Go reads account-wide usage from its API.", language: store.language))
                 .scaledFont(10).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
             if !store.visibleProviders.isEmpty {
                 Text(localized("推定コストはAPI標準単価での換算額（USD）。サブスクの請求額とは異なります。", "Estimated cost uses standard API rates (USD); it is not your subscription bill.", language: store.language))
@@ -118,7 +130,14 @@ private struct ProviderCard: View {
     let bridgeInstalled: Bool
     let resetCredits: ResetCreditSnapshot?
     let connect: () -> Void
-    private var accent: Color { provider == .claude ? Color(red: 0.78, green: 0.43, blue: 0.29) : Color(red: 0.20, green: 0.58, blue: 0.47) }
+    private var accent: Color {
+        switch provider {
+        case .claude: Color(red: 0.78, green: 0.43, blue: 0.29)
+        case .codex: Color(red: 0.20, green: 0.58, blue: 0.47)
+        case .antigravity: Color(red: 0.20, green: 0.48, blue: 0.96)
+        case .openCodeGo: Color(red: 0.45, green: 0.42, blue: 0.68)
+        }
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ProviderHeader(provider: provider, accent: accent, period: period, language: language,
@@ -152,6 +171,9 @@ private struct ProviderCard: View {
                             Button(localized("Claude Codeと接続", "Connect Claude Code", language: language), action: connect).controlSize(.small)
                         }
                     }
+                } else if provider == .antigravity {
+                    Text(localized("Antigravity CLI（agy）から取得した制限を表示します。Gemini枠とClaude & GPT枠を分けて表示します。", "Shows limits from the Antigravity CLI (agy). Gemini and Claude & GPT pools appear separately.", language: language))
+                        .font(.caption).foregroundStyle(.secondary)
                 } else {
                     Text(localized("ChatGPT（Codex CLI）のログとapp serverから取得した制限を表示します。追加枠やLuna Reserveは別枠で表示します。", "Shows limits from ChatGPT (Codex CLI) logs and the Codex app server. Extra usage and Luna Reserve appear separately.", language: language))
                         .font(.caption).foregroundStyle(.secondary)
