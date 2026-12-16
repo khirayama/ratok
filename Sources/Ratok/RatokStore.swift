@@ -142,15 +142,7 @@ final class UsageStore {
 
     /// Limits come from the OpenCode Go account API; token counts come from local logs.
     private func applyOpenCodeGoLimits(to snapshots: inout [Provider: UsageSnapshot]) {
-        var go = snapshots[.openCodeGo] ?? UsageSnapshot()
-        go.endpoint = .openCodeGo
-        if let account = openCodeGoLastSnapshot {
-            go.limits = account.limits
-            for issue in account.issues where !go.issues.contains(issue) {
-                go.issues.append(issue)
-            }
-        }
-        snapshots[.openCodeGo] = go
+        snapshots.applyOpenCodeGo(openCodeGoLastSnapshot)
     }
 
     var showsMenuBarUsage: Bool { showsMenuBarUsage(providerSettings) }
@@ -370,9 +362,9 @@ final class UsageStore {
     /// Account limits come from outside the log scan, so they are kept on figures as they stream in.
     private func applyKnownLimits(to snapshots: inout [Provider: UsageSnapshot]) {
         applyOpenCodeGoLimits(to: &snapshots)
-        Self.merge(codexAccountLimits, into: &snapshots, for: .codex)
-        Self.merge(claudeAccountLimits, into: &snapshots, for: .claude)
-        Self.merge(antigravityAccountLimits, into: &snapshots, for: .antigravity)
+        snapshots.mergeLimits(codexAccountLimits, for: .codex)
+        snapshots.mergeLimits(claudeAccountLimits, for: .claude)
+        snapshots.mergeLimits(antigravityAccountLimits, for: .antigravity)
     }
 
     /// Rollouts record only the pool a session used, so pools such as Luna Reserve come from the app
@@ -380,16 +372,9 @@ final class UsageStore {
     /// from the account; Antigravity limits come from `agy usage`. All are merged onto the figures
     /// the log scan produced.
     private func mergeAccountLimits() {
-        Self.merge(codexAccountLimits, into: &snapshots, for: .codex)
-        Self.merge(claudeAccountLimits, into: &snapshots, for: .claude)
-        Self.merge(antigravityAccountLimits, into: &snapshots, for: .antigravity)
-    }
-
-    private static func merge(_ limits: LimitSnapshot?, into snapshots: inout [Provider: UsageSnapshot],
-                              for provider: Provider) {
-        guard let limits, var snapshot = snapshots[provider] else { return }
-        snapshot.limits = snapshot.limits?.merging(limits) ?? limits
-        snapshots[provider] = snapshot
+        snapshots.mergeLimits(codexAccountLimits, for: .codex)
+        snapshots.mergeLimits(claudeAccountLimits, for: .claude)
+        snapshots.mergeLimits(antigravityAccountLimits, for: .antigravity)
     }
 
     private func refreshClaudeAccount(force: Bool) {
