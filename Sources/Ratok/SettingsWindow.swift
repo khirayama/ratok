@@ -107,6 +107,30 @@ private struct GeneralSettings: View {
                 Text(localized("何を表示するかは各プロバイダーのタブで選びます。", "Choose what each provider shows in its own tab.", language: language))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section(localized("コマンドラインツール", "Command-line tool", language: language)) {
+                LabeledContent(localized("状態", "Status", language: language)) {
+                    Text(cliStatusTitle)
+                }
+                HStack {
+                    Text(cliFootnote)
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    switch store.cliStatus {
+                    case .notInstalled:
+                        Button(localized("インストール", "Install", language: language), action: store.installCLI)
+                    case .installed:
+                        Button(localized("削除", "Remove", language: language), role: .destructive, action: store.uninstallCLI)
+                    case .pointsElsewhere:
+                        Button(localized("削除", "Remove", language: language), role: .destructive, action: store.uninstallCLI)
+                        Button(localized("更新", "Update", language: language), action: store.installCLI)
+                    case .conflict:
+                        EmptyView()
+                    }
+                }
+                if let cliError = store.cliError {
+                    Text(cliError).font(.caption).foregroundStyle(.red)
+                }
+            }
             Section(localized("アップデート", "Updates", language: language)) {
                 Toggle(localized("アップデートを自動確認", "Automatically check for updates", language: language),
                        isOn: $updates.automaticallyChecksForUpdates)
@@ -125,6 +149,37 @@ private struct GeneralSettings: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear { store.refreshCLIStatus() }
+    }
+
+    private var cliStatusTitle: String {
+        switch store.cliStatus {
+        case .installed:
+            localized("インストール済み", "Installed", language: language)
+        case .pointsElsewhere:
+            localized("別の場所を参照中", "Points elsewhere", language: language)
+        case .notInstalled:
+            localized("未インストール", "Not installed", language: language)
+        case .conflict:
+            localized("競合あり", "Conflict", language: language)
+        }
+    }
+
+    private var cliFootnote: String {
+        switch store.cliStatus {
+        case .pointsElsewhere(let target):
+            localized("~/.local/bin/ratok は現在 \(target) を指しています。PATH に ~/.local/bin を含めると ratok で起動できます。",
+                      "~/.local/bin/ratok currently points to \(target). Add ~/.local/bin to PATH to run ratok.",
+                      language: language)
+        case .conflict:
+            localized("~/.local/bin/ratok に Ratok 以外のファイルまたはリンクが存在するため変更しません。手動で確認してください。",
+                      "~/.local/bin/ratok is another file or link, so Ratok will not modify it.",
+                      language: language)
+        case .installed, .notInstalled:
+            localized("~/.local/bin/ratok にシンボリックリンクを作成します。PATH に ~/.local/bin を含めると ratok で起動できます。",
+                      "Creates a symlink at ~/.local/bin/ratok. Add ~/.local/bin to PATH to run ratok.",
+                      language: language)
+        }
     }
 }
 

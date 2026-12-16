@@ -21,6 +21,9 @@ struct UsageDependencies {
     var disconnectBridge: () throws -> Void
     /// Brings the status line's copy of the helper up to date after an app update.
     var refreshBridgeHelper: () -> Void
+    var cliStatus: () -> CLIInstallStatus
+    var installCLI: () throws -> Void
+    var uninstallCLI: () throws -> Void
     var defaults: UserDefaults
     var systemLanguage: () -> AppLanguage
     /// Refreshes every 30 seconds; tests call `refresh` themselves.
@@ -74,6 +77,15 @@ extension UsageDependencies {
                       let executable = statusLineHelper else { return }
                 Task.detached { try? BridgeInstaller().refreshHelper(executable: executable) }
             },
+            cliStatus: { CLIInstaller().status(for: statusLineHelper) },
+            installCLI: {
+                guard let executable = statusLineHelper else {
+                    throw CLIInstallerError.missingExecutable(
+                        path: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/RatokCLI").path)
+                }
+                try CLIInstaller().install(executable: executable)
+            },
+            uninstallCLI: { try CLIInstaller().uninstall() },
             defaults: .standard,
             systemLanguage: { AppLanguage.systemDefault() },
             polls: true)

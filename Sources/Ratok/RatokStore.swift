@@ -103,6 +103,8 @@ final class UsageStore {
     var updatedAt: Date?
     var bridgeInstalled: Bool
     var error: String?
+    var cliStatus: CLIInstallStatus
+    var cliError: String?
     /// Figures streamed so far, keyed by the log source they came from.
     @ObservationIgnored private var liveScans: [Provider: [Provider: UsageSnapshot]] = [:]
     @ObservationIgnored private var scanGeneration = 0
@@ -199,6 +201,7 @@ final class UsageStore {
         period = defaults.string(forKey: "period").flatMap(UsagePeriod.init(rawValue:)) ?? .today
         grouping = defaults.string(forKey: "usageGrouping").flatMap(UsageGrouping.init(rawValue:)) ?? .model
         bridgeInstalled = dependencies.bridgeInstalled()
+        cliStatus = dependencies.cliStatus()
 
         // Detection reads the Keychain through a helper process, which can take a moment or show
         // an access prompt. Doing it in the background lets the menu bar appear immediately.
@@ -305,6 +308,7 @@ final class UsageStore {
             mergeAccountLimits()
             updatedAt = dependencies.now()
             bridgeInstalled = dependencies.bridgeInstalled()
+            cliStatus = dependencies.cliStatus()
             guard refreshQueued else { return }
             refreshQueued = false
             force = manualRefreshQueued
@@ -555,6 +559,47 @@ final class UsageStore {
         case .unsafeSupportDirectory(let path):
             localized("\(path) は他のユーザーや同期サービスが書き換えられる場所にあるため使えません。",
                       "\(path) could be changed by other users or a sync service, so it is not used.", language: language)
+        case nil:
+            error.localizedDescription
+        }
+    }
+
+    func refreshCLIStatus() {
+        cliStatus = dependencies.cliStatus()
+    }
+
+    func installCLI() {
+        do {
+            try dependencies.installCLI()
+            cliStatus = dependencies.cliStatus()
+            cliError = nil
+        } catch {
+            cliStatus = dependencies.cliStatus()
+            cliError = localized("CLIをインストールできませんでした: \(cliErrorText(error))",
+                                 "Could not install CLI: \(cliErrorText(error))", language: language)
+        }
+    }
+
+    func uninstallCLI() {
+        do {
+            try dependencies.uninstallCLI()
+            cliStatus = dependencies.cliStatus()
+            cliError = nil
+        } catch {
+            cliStatus = dependencies.cliStatus()
+            cliError = localized("CLIを削除できませんでした: \(cliErrorText(error))",
+                                 "Could not remove CLI: \(cliErrorText(error))", language: language)
+        }
+    }
+
+    private func cliErrorText(_ error: any Error) -> String {
+        switch error as? CLIInstallerError {
+        case .missingExecutable(let path):
+            localized("RatokCLI が見つかりません（\(path)）。",
+                      "RatokCLI was not found at \(path).", language: language)
+        case .existingFileConflict(let path):
+            localized("\(path) に別のファイルまたはリンクが存在するため変更しませんでした。",
+                      "\(path) already exists as another file or link, so it was left unchanged.", language: language)
         case nil:
             error.localizedDescription
         }

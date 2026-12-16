@@ -51,6 +51,38 @@ private struct Harness {
 }
 
 @MainActor
+@Test func cliInstallUpdatesStatusAndIsolatesErrorsFromClaudeError() {
+    let logs = FakeLogs()
+    var status: CLIInstallStatus = .notInstalled
+    var shouldFail = false
+    var deps = makeDependencies(logs: logs, now: Date(timeIntervalSince1970: 1_800_000_000))
+    deps.cliStatus = { status }
+    deps.installCLI = {
+        if shouldFail { throw CLIInstallerError.existingFileConflict(path: "/tmp/ratok") }
+        status = .installed
+    }
+    deps.uninstallCLI = {
+        status = .notInstalled
+    }
+
+    let store = UsageStore(dependencies: deps)
+    #expect(store.cliStatus == .notInstalled)
+
+    store.installCLI()
+    #expect(store.cliStatus == .installed)
+    #expect(store.cliError == nil)
+
+    shouldFail = true
+    store.installCLI()
+    #expect(store.cliError != nil)
+    #expect(store.error == nil)
+
+    store.uninstallCLI()
+    #expect(store.cliStatus == .notInstalled)
+    #expect(store.cliError == nil)
+}
+
+@MainActor
 @Test func aScanThatStartedBeforeAPeriodSwitchIsDiscardedAndRepeated() async {
     let harness = Harness()
     let store = harness.store()
