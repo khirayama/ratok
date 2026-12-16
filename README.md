@@ -24,7 +24,7 @@ ChatGPT・Claude・OpenCode Go・Gemini（Antigravity CLI）の使用状況を�
 - 30秒ごとにローカルログの変更分を読み込む
 - Codex CLI・Antigravity CLI（`agy`）を起動していなくても、5分ごとに制限を取得してリセットを反映
 - Claude Codeの既存status lineを保持する接続・解除
-- ターミナル用のダッシュボード（`RatokCLI --tui`）と、テキスト・JSONでの一括出力（`--once`／`--json`）
+- ターミナル用のダッシュボード（`ratok` / `RatokCLI --tui`）と、テキスト・JSONでの一括出力（`--once`／`--json`）。設定ウインドウの「一般」タブから`~/.local/bin/ratok`を作成・削除可能
 
 ## ライセンス
 
@@ -45,11 +45,16 @@ rtk proxy open dist/Ratok.app
 
 アプリに同梱の`RatokCLI`で、同じ集計をターミナルに表示できます。アプリを起動していなくても使えます。
 
+設定ウインドウの「一般」タブの「コマンドラインツール」から、`~/.local/bin/ratok`へのシンボリックリンクを作成・削除できます（`just install-cli`／`sh scripts/install-cli.sh`でも同様です）。`~/.local/bin`が`PATH`に含まれていれば、`ratok`で直接起動できます。
+
 ```sh
-ln -s /Applications/Ratok.app/Contents/Helpers/RatokCLI ~/.local/bin/ratok   # 任意
+ratok                                         # 端末では --tui、パイプやリダイレクト時は --once
+ratok --period 7d                             # 出力形式を省略しても同様に自動判定
 ratok --tui                                   # 対話型のダッシュボード
 ratok --once --period 7d                      # 一度だけテキストで出力
 ratok --json --providers claude,chatgpt       # JSONで出力
+ratok --help                                  # ヘルプを表示
+ratok --version                               # バージョンを表示
 ```
 
 | オプション | 値 |
