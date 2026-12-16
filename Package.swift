@@ -10,12 +10,15 @@ let package = Package(
         .target(name: "UsageCore"),
         // The Claude Code status line runs a copy of this helper outside the app bundle, so it must
         // not link Sparkle, which only resolves from the bundle's Frameworks folder.
-        .executableTarget(name: "RatokCLI", dependencies: ["UsageCore"]),
+        // The terminal dashboard stays out of the app binary; only RatokCLI links it.
+        .target(name: "RatokTerminal", dependencies: ["UsageCore"]),
+        .executableTarget(name: "RatokCLI", dependencies: ["UsageCore", "RatokTerminal"]),
         .executableTarget(name: "Ratok", dependencies: ["UsageCore", .product(name: "Sparkle", package: "Sparkle")], resources: [.process("Resources")], swiftSettings: [
             .defaultIsolation(MainActor.self),
             .enableUpcomingFeature("NonisolatedNonsendingByDefault")
         ], linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]),
         .testTarget(name: "UsageCoreTests", dependencies: ["UsageCore"]),
+        .testTarget(name: "RatokTerminalTests", dependencies: ["RatokTerminal", "UsageCore"]),
         .testTarget(name: "RatokTests", dependencies: ["Ratok", "UsageCore"])
     ]
 )
