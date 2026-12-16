@@ -32,25 +32,65 @@ import UsageCore
 @Test func otherModesAreLeftToTheStatusLineCommands() {
     #expect(TerminalOptions.parse(["RatokCLI", "--diagnose"]) == nil)
     #expect(TerminalOptions.parse(["RatokCLI", "--capture-claude"]) == nil)
+    #expect(TerminalOptions.parse(["RatokCLI", "--tui", "--diagnose"]) == .failure(.unknownArgument("--diagnose")))
 }
 
 @Test func argumentsSelectOutputPeriodGroupingAndProviders() throws {
     let tui = try #require(TerminalOptions.parse(["RatokCLI", "--tui"])).get()
-    #expect(tui.output == .interactive)
-    #expect(tui.period == .today)
-    #expect(tui.grouping == .model)
-    #expect(tui.providers == Provider.menuBarOrder)
+    #expect(tui == .run(TerminalOptions(output: .interactive)))
 
     let once = try #require(TerminalOptions.parse(
         ["RatokCLI", "--once", "--period", "7d", "--group", "tool-model", "--providers", "gemini,claude"])).get()
-    #expect(once.output == .text)
-    #expect(once.period == .week)
-    #expect(once.grouping == .toolAndModel)
-    // Always in the dashboard's order, whatever order they were given in.
-    #expect(once.providers == [.claude, .antigravity])
+    #expect(once == .run(TerminalOptions(output: .text, period: .week, grouping: .toolAndModel,
+                                         providers: [.claude, .antigravity])))
 
-    #expect(try #require(TerminalOptions.parse(["RatokCLI", "--json", "--period", "month"])).get().period == .thisMonth)
-    #expect(try #require(TerminalOptions.parse(["RatokCLI", "--json", "--period", "30d"])).get().period == .month)
+    guard case .success(.run(let month)) = TerminalOptions.parse(["RatokCLI", "--json", "--period", "month"]) else {
+        Issue.record("expected .run")
+        return
+    }
+    #expect(month.period == .thisMonth)
+    guard case .success(.run(let thirtyDays)) = TerminalOptions.parse(["RatokCLI", "--json", "--period=30d"]) else {
+        Issue.record("expected .run")
+        return
+    }
+    #expect(thirtyDays.period == .month)
+}
+
+@Test func defaultsFollowInteractivityAndSupportEqualsHelpAndVersion() throws {
+    #expect(try #require(TerminalOptions.parse(["ratok"], isInteractive: true)).get()
+        == .run(TerminalOptions(output: .interactive)))
+    #expect(try #require(TerminalOptions.parse(["ratok"], isInteractive: false)).get()
+        == .run(TerminalOptions(output: .text)))
+    #expect(try #require(TerminalOptions.parse(["ratok", "--period=7d", "--group=effort"], isInteractive: false)).get()
+        == .run(TerminalOptions(output: .text, period: .week, grouping: .effort)))
+
+    #expect(try #require(TerminalOptions.parse(["ratok", "-h"])).get() == .help)
+    #expect(try #require(TerminalOptions.parse(["ratok", "--help"])).get() == .help)
+    #expect(try #require(TerminalOptions.parse(["ratok", "help"])).get() == .help)
+    #expect(try #require(TerminalOptions.parse(["ratok", "--tui", "--help"])).get() == .help)
+    #expect(try #require(TerminalOptions.parse(["ratok", "-v"])).get() == .version)
+    #expect(try #require(TerminalOptions.parse(["ratok", "--version"])).get() == .version)
+}
+
+@Test func versionTextReadsAppBundleInfoPlistThroughSymlink() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let contents = root.appendingPathComponent("Ratok.app/Contents")
+    let helpers = contents.appendingPathComponent("Helpers")
+    try FileManager.default.createDirectory(at: helpers, withIntermediateDirectories: true)
+    let helper = helpers.appendingPathComponent("RatokCLI")
+    try Data("#!/bin/sh\n".utf8).write(to: helper)
+    let plist: [String: Any] = [
+        "CFBundleIdentifier": "dev.ratok.mac",
+        "CFBundleShortVersionString": "1.2.3",
+    ]
+    let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+    try plistData.write(to: contents.appendingPathComponent("Info.plist"))
+
+    let symlink = root.appendingPathComponent("ratok")
+    try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: helper)
+    #expect(TerminalOptions.versionText(executableURL: symlink) == "Ratok 1.2.3")
+    #expect(TerminalOptions.versionText(executableURL: nil) == "Ratok dev")
 }
 
 @Test func invalidArgumentsAreReported() {
@@ -58,6 +98,8 @@ import UsageCore
     #expect(TerminalOptions.parse(["RatokCLI", "--tui", "--period"]) == .failure(.missingValue("--period")))
     #expect(TerminalOptions.parse(["RatokCLI", "--tui", "--period", "year"])
         == .failure(.invalidValue(option: "--period", value: "year")))
+    #expect(TerminalOptions.parse(["RatokCLI", "--tui", "--period="])
+        == .failure(.invalidValue(option: "--period", value: "")))
     #expect(TerminalOptions.parse(["RatokCLI", "--once", "--providers", "claude,bard"])
         == .failure(.invalidValue(option: "--providers", value: "claude,bard")))
     #expect(TerminalOptions.parse(["RatokCLI", "--once", "--verbose"]) == .failure(.unknownArgument("--verbose")))
