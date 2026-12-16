@@ -24,6 +24,7 @@ ChatGPT・Claude・OpenCode Go・Gemini（Antigravity CLI）の使用状況を�
 - 30秒ごとにローカルログの変更分を読み込む
 - Codex CLI・Antigravity CLI（`agy`）を起動していなくても、5分ごとに制限を取得してリセットを反映
 - Claude Codeの既存status lineを保持する接続・解除
+- ターミナル用のダッシュボード（`RatokCLI --tui`）と、テキスト・JSONでの一括出力（`--once`／`--json`）
 
 ## ライセンス
 
@@ -39,6 +40,27 @@ rtk proxy open dist/Ratok.app
 ```
 
 `dist/Ratok.app`をApplicationsへ移動して使えます。ローカルビルドと現在のGitHub Releasesのビルドはアドホック署名です。Developer ID署名と公証は未対応です。Xcodeで`Package.swift`を開くこともできます。
+
+## ターミナルで見る
+
+アプリに同梱の`RatokCLI`で、同じ集計をターミナルに表示できます。アプリを起動していなくても使えます。
+
+```sh
+ln -s /Applications/Ratok.app/Contents/Helpers/RatokCLI ~/.local/bin/ratok   # 任意
+ratok --tui                                   # 対話型のダッシュボード
+ratok --once --period 7d                      # 一度だけテキストで出力
+ratok --json --providers claude,chatgpt       # JSONで出力
+```
+
+| オプション | 値 |
+| --- | --- |
+| `--period` | `today`（既定）／`7d`／`30d`／`month` |
+| `--group` | `model`（既定）／`effort`／`model-effort`／`tool`／`tool-model` |
+| `--providers` | `chatgpt`／`claude`／`opencode-go`／`gemini`のカンマ区切り（既定はすべて） |
+
+`--tui`はローカルログを30秒ごと、アカウントの制限を5分ごとに取得します。キー操作は`1`〜`4`（または`Tab`）で期間、`g`で内訳の種類、`b`で内訳の表示・非表示、`r`で更新、`↑`／`↓`・`j`／`k`・`Space`でスクロール、`q`／`Esc`／`Ctrl+C`で終了です。内訳は各プロバイダー8行までで、`--once`と`--json`は全行を出力します。`NO_COLOR`を設定すると色を付けません。
+
+表示は日本語のみです。アプリの表示・非表示などの設定は共有しないため、`--providers`で絞り込んでください。OpenCode GoのAPIキーと制限の取得元はアプリと同じです。Codex CLIは、`PATH`上にあれば直接起動します。見つからなければ、アプリと同じくログインシェル経由で起動します。
 
 ## Claudeの制限表示
 
