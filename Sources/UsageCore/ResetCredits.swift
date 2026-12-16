@@ -102,12 +102,29 @@ public enum CodexAppServer {
     /// A broken app server must not grow this buffer without bound.
     private static let maximumResponseBytes = 16 << 20
 
+    /// `codex` on the process's own PATH. Only a process started from a shell has the user's PATH,
+    /// so the app from Finder still goes through the login shell.
+    static func executableOnPath(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                 manager: FileManager = .default) -> URL? {
+        guard let path = environment["PATH"] else { return nil }
+        return path.split(separator: ":").filter { !$0.isEmpty }
+            .map { URL(fileURLWithPath: String($0)).appendingPathComponent("codex") }
+            .first { manager.isExecutableFile(atPath: $0.path) }
+    }
+
     /// Blocks until Codex answers or `timeout` passes.
     public static func readAccount(timeout: TimeInterval = 20, now: Date = Date()) -> CodexAccountRead {
         let process = Process()
-        // Apps launched from Finder lack the user's PATH (npm, Homebrew, version managers); their shell has it.
-        process.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
-        process.arguments = ["-ilc", "exec codex app-server"]
+        if let executable = executableOnPath() {
+            // An interactive shell opens /dev/tty itself, so started from a terminal program such as
+            // `RatokCLI --tui` it would stop on the terminal rather than answer.
+            process.executableURL = executable
+            process.arguments = ["app-server"]
+        } else {
+            // Apps launched from Finder lack the user's PATH (npm, Homebrew, version managers); their shell has it.
+            process.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
+            process.arguments = ["-ilc", "exec codex app-server"]
+        }
         let input = Pipe(), output = Pipe()
         process.standardInput = input
         process.standardOutput = output
