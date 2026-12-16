@@ -376,4 +376,5 @@ public enum UsagePaths {
         ProcessInfo.processInfo.environment["ANTIGRAVITY_CLI_DIR"].map { URL(fileURLWithPath: $0) }
             ?? home.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
     }
+    public static var cliLink: URL { home.appendingPathComponent(".local/bin/ratok") }
 }
