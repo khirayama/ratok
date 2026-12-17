@@ -30,6 +30,7 @@ final class SettingsWindowController {
 private enum SettingsTab: Hashable {
     case general
     case provider(Provider)
+    case remote
 }
 
 struct SettingsView: View {
@@ -50,10 +51,13 @@ struct SettingsView: View {
                         .tabItem { Text(provider.name) }
                         .tag(SettingsTab.provider(provider))
                 }
+                RemoteSettingsView(store: store)
+                    .tabItem { Text(localized("リモート", "Remote", language: store.language)) }
+                    .tag(SettingsTab.remote)
             }
             .padding(.horizontal, 12).padding(.bottom, 12)
         }
-        .frame(minWidth: 520, idealWidth: 520, minHeight: 560, idealHeight: 560)
+        .frame(minWidth: 560, idealWidth: 560, minHeight: 560, idealHeight: 560)
         .environment(\.locale, store.language.locale)
         .onChange(of: store.language) { SettingsWindowController.shared.updateTitle(language: store.language) }
     }
@@ -282,6 +286,18 @@ private struct ProviderSettingsView: View {
                 }
                 if let error = store.error { Text(error).font(.caption).foregroundStyle(.red) }
             }
+            Section {
+                Toggle(localized("期限切れ時にClaude CLIで自動更新", "Auto-renew expired token via Claude CLI", language: language),
+                       isOn: $store.autoRenewClaudeToken)
+            } header: {
+                Text(localized("トークン自動更新", "Automatic token renewal", language: language))
+            } footer: {
+                Text(localized(
+                    "OAuthトークンが期限切れで、status lineやSSHリモートからも最新の制限が取れない場合のみ、最小構成の `claude -p`（haiku・ツール無効・履歴非保存）を1回実行して更新します（少量のトークンを消費します）。",
+                    "Only when the OAuth token is expired and no fresh limits arrive from the status line or SSH remotes, runs a minimal `claude -p` (haiku, tools disabled, no saved session) to renew it (consumes a tiny amount of tokens).",
+                    language: language))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         case .openCodeGo:
             Section(localized("APIキー", "API key", language: language)) {
                 OpenCodeGoKeySettings(store: store)
@@ -324,5 +340,118 @@ private struct OpenCodeGoKeySettings: View {
                        : localized("設定…", "Set…", language: language)) { editing = true }
             }
         }
+    }
+}
+
+private struct RemoteSettingsView: View {
+    @Bindable var store: UsageStore
+    @State private var hostInput = ""
+    @State private var commandPathInput = ""
+    @State private var addError: String?
+    private var language: AppLanguage { store.language }
+
+    var body: some View {
+        Form {
+            Section {
+                Text(localized(
+                    "他のMacにSSHで接続し、`ratok --json` の結果を取り込んでトークン数と制限を統合します（既定はオフ）。接続先のMacに `ratok` CLIがインストールされ、鍵認証などでパスワードなしSSH接続できる必要があります。",
+                    "Connects to other Macs over non-interactive SSH (`ratok --json`) to merge token usage and limits (off by default). The remote Mac needs `ratok` CLI installed and passwordless SSH (e.g. key auth) configured.",
+                    language: language))
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Section {
+                if store.remoteHosts.isEmpty {
+                    Text(localized("登録されたリモートMacはありません。", "No remote Macs registered.", language: language))
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(store.remoteHosts) { remote in
+                        HStack(alignment: .center, spacing: 10) {
+                            Toggle(isOn: Binding(
+                                get: { remote.enabled },
+                                set: { store.setRemoteHostEnabled(remote.id, enabled: $0) }
+                            )) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(remote.host).font(.body)
+                                    if !remote.commandPath.isEmpty {
+                                        Text(remote.commandPath).font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                    Text(statusText(for: remote))
+                                        .font(.caption)
+                                        .foregroundStyle(statusColor(for: remote))
+                                }
+                            }
+                            Spacer()
+                            Button(localized("削除", "Remove", language: language), role: .destructive) {
+                                store.removeRemoteHost(remote.id)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    HStack {
+                        Spacer()
+                        Button(localized("今すぐ同期", "Sync now", language: language)) {
+                            store.syncRemotesNow()
+                        }
+                        .disabled(store.enabledRemoteHosts.isEmpty)
+                    }
+                }
+            } header: {
+                Text(localized("登録済みホスト", "Registered hosts", language: language))
+            }
+            Section {
+                TextField(localized("SSHホスト名（例: mac1 または user@host）", "SSH host (e.g. mac1 or user@host)", language: language),
+                          text: $hostInput)
+                    .textFieldStyle(.roundedBorder)
+                TextField(localized("ratok コマンドパス（省略可）", "ratok command path (optional)", language: language),
+                          text: $commandPathInput)
+                    .textFieldStyle(.roundedBorder)
+                if let addError {
+                    Text(addError).font(.caption).foregroundStyle(.red)
+                }
+                HStack {
+                    Spacer()
+                    Button(localized("追加", "Add", language: language)) {
+                        if let error = store.addRemoteHost(host: hostInput, commandPath: commandPathInput) {
+                            addError = error
+                        } else {
+                            addError = nil
+                            hostInput = ""
+                            commandPathInput = ""
+                        }
+                    }
+                    .disabled(hostInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            } header: {
+                Text(localized("ホストを追加", "Add host", language: language))
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func statusText(for remote: RemoteHost) -> String {
+        guard remote.enabled else { return localized("オフ", "Off", language: language) }
+        switch store.remoteStatuses[remote.id] ?? .idle {
+        case .idle:
+            return localized("待機中", "Waiting", language: language)
+        case .syncing:
+            return localized("同期中…", "Syncing…", language: language)
+        case .connected(let date):
+            let time = date.formatted(.dateTime.hour().minute().locale(language.locale))
+            return localized("接続済み (\(time))", "Connected (\(time))", language: language)
+        case .failed(let failure):
+            switch failure {
+            case .invalidHost: return localized("ホスト名が無効", "Invalid host", language: language)
+            case .commandNotFound: return localized("ratok未検出", "ratok not found", language: language)
+            case .connectionFailed: return localized("接続失敗", "Connection failed", language: language)
+            case .timedOut: return localized("タイムアウト", "Timed out", language: language)
+            case .invalidResponse: return localized("応答エラー", "Invalid response", language: language)
+            }
+        }
+    }
+
+    private func statusColor(for remote: RemoteHost) -> Color {
+        guard remote.enabled else { return .secondary }
+        if case .failed = store.remoteStatuses[remote.id] { return .orange }
+        return .secondary
     }
 }

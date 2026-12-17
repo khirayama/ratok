@@ -56,8 +56,12 @@ struct Dashboard: View {
                                                  awaitingUsage: store.awaitingProviders.contains(provider),
                                                  liveUsage: store.countingUsage,
                                                  period: store.period, grouping: store.grouping, language: store.language, bridgeInstalled: store.bridgeInstalled,
+                                                 claudeTokenExpired: provider == .claude && store.showsClaudeTokenExpiredNotice,
+                                                 claudeTokenRenewing: provider == .claude && store.claudeTokenRenewing,
+                                                 claudeTokenRenewError: provider == .claude ? store.claudeTokenRenewError : nil,
                                                  resetCredits: provider == .codex ? store.codexResetCredits : nil,
-                                                 connect: store.toggleBridge)
+                                                 connect: store.toggleBridge,
+                                                 renewClaudeToken: store.renewClaudeTokenManually)
                                 }
                             }
                         }
@@ -74,8 +78,13 @@ struct Dashboard: View {
                 .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 20)
             }
             if let error = store.error { Text(error).font(.caption).foregroundStyle(.red) }
-            Text(localized("トークンはこのMacのログから集計（入力はキャッシュ込み）。Claude・ChatGPT・Geminiの制限はアカウント全体の最終取得値、OpenCode GoはAPIから取得します。", "Tokens are counted from logs on this Mac (input includes cache). Claude, ChatGPT, and Gemini limits show the latest account-wide values; OpenCode Go reads account-wide usage from its API.", language: store.language))
+            Text(store.enabledRemoteHosts.isEmpty
+                 ? localized("トークンはこのMacのログから集計（入力はキャッシュ込み）。Claude・ChatGPT・Geminiの制限はアカウント全体の最終取得値、OpenCode GoはAPIから取得します。", "Tokens are counted from logs on this Mac (input includes cache). Claude, ChatGPT, and Gemini limits show the latest account-wide values; OpenCode Go reads account-wide usage from its API.", language: store.language)
+                 : localized("トークンはこのMacと有効なリモートMacのログを合算（入力はキャッシュ込み）。Claude・ChatGPT・Geminiの制限は最新の取得値、OpenCode GoはAPIから取得します。", "Tokens combine logs from this Mac and enabled remote Macs (input includes cache). Claude, ChatGPT, and Gemini limits show the latest values; OpenCode Go reads account-wide usage from its API.", language: store.language))
                 .scaledFont(10).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+            if !store.enabledRemoteHosts.isEmpty {
+                RemoteSyncFooterRow(hosts: store.enabledRemoteHosts, statuses: store.remoteStatuses, language: store.language)
+            }
             if !store.visibleProviders.isEmpty {
                 Text(localized("推定コストはAPI標準単価での換算額（USD）。サブスクの請求額とは異なります。", "Estimated cost uses standard API rates (USD); it is not your subscription bill.", language: store.language))
                     .scaledFont(10).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
@@ -128,8 +137,12 @@ private struct ProviderCard: View {
     let grouping: UsageGrouping
     let language: AppLanguage
     let bridgeInstalled: Bool
+    let claudeTokenExpired: Bool
+    let claudeTokenRenewing: Bool
+    let claudeTokenRenewError: String?
     let resetCredits: ResetCreditSnapshot?
     let connect: () -> Void
+    let renewClaudeToken: () -> Void
     private var accent: Color {
         switch provider {
         case .claude: Color(red: 0.78, green: 0.43, blue: 0.29)
@@ -157,12 +170,19 @@ private struct ProviderCard: View {
                     ForEach(limits.windows) { window in
                         LimitRow(window: window, accent: accent, language: language, newestFetch: limits.observedAt)
                     }
-                    if Date().timeIntervalSince(limits.observedAt) > 600 {
+                    if claudeTokenExpired {
+                        ClaudeTokenExpiredNotice(language: language, renewing: claudeTokenRenewing,
+                                                 error: claudeTokenRenewError, renew: renewClaudeToken)
+                    } else if Date().timeIntervalSince(limits.observedAt) > 600 {
                         Text(localized("過去の取得値です。\(provider.name)の利用時に更新されます。", "This value is from an earlier fetch. It updates when you use \(provider.name).", language: language))
                             .scaledFont(10).foregroundStyle(.secondary)
                     }
                 } else if provider == .claude {
                     VStack(alignment: .leading, spacing: 6) {
+                        if claudeTokenExpired {
+                            ClaudeTokenExpiredNotice(language: language, renewing: claudeTokenRenewing,
+                                                     error: claudeTokenRenewError, renew: renewClaudeToken)
+                        }
                         Text(bridgeInstalled
                              ? localized("接続済み。Claude Codeで次の応答が返ると制限を表示します。プランによっては提供されません。", "Connected. Limits appear after Claude Code's next response; availability depends on your plan.", language: language)
                              : localized("Claude Codeのstatus lineと接続すると、5時間・週間の制限を表示できます。既存の表示は引き継ぎます。", "Connect to the Claude Code status line to show 5-hour and weekly limits. Your existing status line is preserved.", language: language))
@@ -203,6 +223,74 @@ private struct ProviderCard: View {
 }
 
 /// The provider's icon, name, plan, and the period the figures cover.
+private struct ClaudeTokenExpiredNotice: View {
+    let language: AppLanguage
+    let renewing: Bool
+    let error: String?
+    let renew: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(localized("Claude Codeの認証トークンが期限切れです。Claude Codeを起動すると制限の自動取得が再開します。", "Claude Code's auth token has expired. Launch Claude Code to resume automatic limit refreshes.", language: language))
+                .font(.caption).foregroundStyle(.orange)
+            if renewing {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(localized("トークンを更新中…", "Renewing token…", language: language))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Button(localized("Claude CLIで更新", "Renew via Claude CLI", language: language), action: renew)
+                    .controlSize(.small)
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+        }
+    }
+}
+
+private struct RemoteSyncFooterRow: View {
+    let hosts: [RemoteHost]
+    let statuses: [UUID: RemoteSyncStatus]
+    let language: AppLanguage
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(localized("リモート:", "Remote:", language: language))
+                .scaledFont(10, weight: .medium).foregroundStyle(.secondary)
+            ForEach(hosts) { host in
+                let status = statuses[host.id] ?? .idle
+                Text("\(host.host) (\(label(for: status)))")
+                    .scaledFont(10)
+                    .foregroundStyle(isFailure(status) ? Color.orange : Color.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func isFailure(_ status: RemoteSyncStatus) -> Bool {
+        if case .failed = status { return true }
+        return false
+    }
+
+    private func label(for status: RemoteSyncStatus) -> String {
+        switch status {
+        case .idle: localized("待機中", "Waiting", language: language)
+        case .syncing: localized("同期中", "Syncing", language: language)
+        case .connected(let date): date.formatted(.dateTime.hour().minute().locale(language.locale))
+        case .failed(let failure):
+            switch failure {
+            case .invalidHost: localized("ホスト無効", "Invalid host", language: language)
+            case .commandNotFound: localized("ratok未検出", "ratok missing", language: language)
+            case .connectionFailed: localized("接続失敗", "Failed", language: language)
+            case .timedOut: localized("タイムアウト", "Timed out", language: language)
+            case .invalidResponse: localized("応答エラー", "Bad response", language: language)
+            }
+        }
+    }
+}
+
 private struct ProviderHeader: View {
     let provider: Provider
     let accent: Color

@@ -9,10 +9,12 @@ struct UsageDependencies {
     /// Reads one log tree (`.claude` or `.codex`) for the period starting at `start`, split by endpoint.
     var scanLogs: (_ source: Provider, _ start: Date, _ now: Date,
                    _ progress: (@Sendable ([Provider: UsageSnapshot]) async -> Void)?) async -> [Provider: UsageSnapshot]
-    var readClaudeAccount: () async -> LimitSnapshot?
+    var readClaudeAccount: () async -> ClaudeAccountRead
+    var renewClaudeToken: () async -> ClaudeTokenRenewalResult
     var readCodexAccount: () async -> CodexAccountRead
     var readAntigravityAccount: () async -> LimitSnapshot?
     var readOpenCodeGo: (_ key: String) async -> OpenCodeGoRead
+    var fetchRemote: (_ host: RemoteHost, _ period: UsagePeriod, _ providers: [Provider]) async -> Result<RemoteSyncSnapshot, RemoteSyncFailure>
     var detectOpenCodeGoCredential: () async -> OpenCodeGoCredential?
     var saveOpenCodeGoKey: (_ key: String) throws -> Void
     var removeOpenCodeGoKey: () -> Void
@@ -54,11 +56,15 @@ extension UsageDependencies {
                     return [:]
                 }
             },
-            readClaudeAccount: { await ClaudeAccount.readLimits() },
+            readClaudeAccount: { await ClaudeAccount.readAccount() },
+            renewClaudeToken: { await Task.detached { ClaudeAccount.renewToken() }.value },
             // The app server, agy CLI, and Keychain helper block while they run, so they stay off the main actor.
             readCodexAccount: { await Task.detached { CodexAppServer.readAccount() }.value },
             readAntigravityAccount: { await Task.detached { AntigravityAccount.readLimits() }.value },
             readOpenCodeGo: { await OpenCodeGoAccount.readLimits(key: $0) },
+            fetchRemote: { host, period, providers in
+                await Task.detached { SSHRemoteClient.fetch(host: host, period: period, providers: providers) }.value
+            },
             detectOpenCodeGoCredential: { await Task.detached { OpenCodeGoCredentials.detect() }.value },
             saveOpenCodeGoKey: { try OpenCodeGoCredentials.saveToKeychain($0) },
             removeOpenCodeGoKey: { OpenCodeGoCredentials.removeFromKeychain() },

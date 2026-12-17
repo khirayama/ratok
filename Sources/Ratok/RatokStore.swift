@@ -53,7 +53,10 @@ final class UsageStore {
             // The new period has not been counted yet; limits stay on screen through `snapshots`,
             // while cost and token figures show as unavailable rather than as zero.
             menuBarSnapshots = [:]
-            if showsMenuBarUsage { Task { await refresh() } }
+            localMenuBarSnapshots = [:]
+            if showsMenuBarUsage {
+                Task { await refresh() }
+            }
         }
     }
     var period: UsagePeriod {
@@ -87,6 +90,34 @@ final class UsageStore {
     var openCodeGoStatus: OpenCodeGoStatus = .idle
     var openCodeGoRefreshing = false
     var codexResetCredits: ResetCreditSnapshot?
+    var claudeTokenExpired = false
+    var autoRenewClaudeToken: Bool {
+        didSet {
+            defaults.set(autoRenewClaudeToken, forKey: "autoRenewClaudeToken")
+            if autoRenewClaudeToken && !oldValue && showsClaudeTokenExpiredNotice {
+                renewClaudeTokenIfNeeded(manual: false)
+            }
+        }
+    }
+    var claudeTokenRenewing = false
+    var claudeTokenRenewError: String?
+    @ObservationIgnored private var claudeTokenRenewAttemptedAt: Date?
+    var remoteHosts: [RemoteHost] = [] {
+        didSet {
+            if let data = try? JSONEncoder().encode(remoteHosts) {
+                defaults.set(data, forKey: "remoteHosts")
+            }
+        }
+    }
+    var remoteStatuses: [UUID: RemoteSyncStatus] = [:]
+    @ObservationIgnored private var localSnapshots: [Provider: UsageSnapshot] = [:]
+    @ObservationIgnored private var localMenuBarSnapshots: [Provider: UsageSnapshot] = [:]
+    @ObservationIgnored private var localCodexResetCredits: ResetCreditSnapshot?
+    @ObservationIgnored private var remoteSnapshotsByPeriod: [UsagePeriod: [UUID: RemoteSyncSnapshot]] = [:]
+    @ObservationIgnored private var remoteLimitsByHost: [UUID: [Provider: LimitSnapshot]] = [:]
+    @ObservationIgnored private var remoteCodexResetCreditsByHost: [UUID: ResetCreditSnapshot] = [:]
+    @ObservationIgnored private var remoteRequestedAt: [UUID: [UsagePeriod: Date]] = [:]
+    @ObservationIgnored private var remoteInFlight: Set<String> = []
     @ObservationIgnored private var codexAccountLimits: LimitSnapshot?
     @ObservationIgnored private var claudeAccountLimits: LimitSnapshot?
     @ObservationIgnored private var claudeAccountRequestedAt: Date?
@@ -141,6 +172,16 @@ final class UsageStore {
 
     var openCodeGoKeyConfigured: Bool { openCodeGoKeySource != nil }
     var openCodeGoUsesSavedKey: Bool { openCodeGoKeySource == .keychain }
+    var enabledRemoteHosts: [RemoteHost] { remoteHosts.filter(\.enabled) }
+
+    /// Shows the expired-token notice only when Claude has no fresh limits from status line or SSH remote.
+    var showsClaudeTokenExpiredNotice: Bool {
+        guard claudeTokenExpired else { return false }
+        let now = dependencies.now()
+        guard let limits = snapshots[.claude]?.limits, !limits.windows.isEmpty else { return true }
+        if limits.windows.allSatisfy({ $0.expired(at: now) }) { return true }
+        return now.timeIntervalSince(limits.observedAt) > 600
+    }
 
     /// Limits come from the OpenCode Go account API; token counts come from local logs.
     private func applyOpenCodeGoLimits(to snapshots: inout [Provider: UsageSnapshot]) {
@@ -197,11 +238,16 @@ final class UsageStore {
             .flatMap(MenuBarPercentageMode.init(rawValue:)) ?? .remaining
         showsMenuBarPercentSign = defaults.object(forKey: "showsMenuBarPercentSign") as? Bool ?? true
         includeCacheInMenuBarTokens = defaults.bool(forKey: "includeCacheInMenuBarTokens")
+        autoRenewClaudeToken = defaults.bool(forKey: "autoRenewClaudeToken")
         menuBarPeriod = defaults.string(forKey: "menuBarPeriod").flatMap(UsagePeriod.init(rawValue:)) ?? .today
         period = defaults.string(forKey: "period").flatMap(UsagePeriod.init(rawValue:)) ?? .today
         grouping = defaults.string(forKey: "usageGrouping").flatMap(UsageGrouping.init(rawValue:)) ?? .model
         bridgeInstalled = dependencies.bridgeInstalled()
         cliStatus = dependencies.cliStatus()
+        if let data = defaults.data(forKey: "remoteHosts"),
+           let decoded = try? JSONDecoder().decode([RemoteHost].self, from: data) {
+            remoteHosts = decoded
+        }
 
         // Detection reads the Keychain through a helper process, which can take a moment or show
         // an access prompt. Doing it in the background lets the menu bar appear immediately.
@@ -274,6 +320,7 @@ final class UsageStore {
             if isVisible(.claude) { refreshClaudeAccount(force: force) }
             if isVisible(.openCodeGo) { refreshOpenCodeGo(force: force) }
             if isVisible(.antigravity) { refreshAntigravityAccount(force: force) }
+            refreshRemotes(force: force)
             let selectedPeriod = period
             let selectedMenuBarPeriod = menuBarScanPeriod
             let now = dependencies.now()
@@ -299,13 +346,11 @@ final class UsageStore {
                 manualRefreshQueued = false
                 continue
             }
-            snapshots = usage
-            menuBarSnapshots = menuUsage
+            localSnapshots = usage
+            localMenuBarSnapshots = menuUsage
             awaitingProviders = []
             liveScans = [:]
-            applyOpenCodeGoLimits(to: &snapshots)
-            applyOpenCodeGoLimits(to: &menuBarSnapshots)
-            mergeAccountLimits()
+            rebuildDisplayedSnapshots()
             updatedAt = dependencies.now()
             bridgeInstalled = dependencies.bridgeInstalled()
             cliStatus = dependencies.cliStatus()
@@ -363,9 +408,14 @@ final class UsageStore {
         awaitingProviders.subtract(snapshots.keys)
     }
 
-    /// Account limits come from outside the log scan, so they are kept on figures as they stream in.
+    /// Account and remote limits come from outside the log scan, so they are kept on figures as they stream in.
     private func applyKnownLimits(to snapshots: inout [Provider: UsageSnapshot]) {
         applyOpenCodeGoLimits(to: &snapshots)
+        for host in enabledRemoteHosts {
+            for (provider, limits) in remoteLimitsByHost[host.id] ?? [:] {
+                snapshots.mergeLimits(limits, for: provider)
+            }
+        }
         snapshots.mergeLimits(codexAccountLimits, for: .codex)
         snapshots.mergeLimits(claudeAccountLimits, for: .claude)
         snapshots.mergeLimits(antigravityAccountLimits, for: .antigravity)
@@ -381,15 +431,117 @@ final class UsageStore {
         snapshots.mergeLimits(antigravityAccountLimits, for: .antigravity)
     }
 
+    private func rebuildDisplayedSnapshots() {
+        let now = dependencies.now()
+        snapshots = combinedSnapshots(base: localSnapshots, period: period, now: now)
+        if menuBarScanPeriod != nil {
+            menuBarSnapshots = combinedSnapshots(base: localMenuBarSnapshots, period: menuBarPeriod, now: now)
+        } else {
+            menuBarSnapshots = [:]
+        }
+        var newestCredits = localCodexResetCredits
+        for host in enabledRemoteHosts {
+            guard let remoteCredits = remoteCodexResetCreditsByHost[host.id] else { continue }
+            if newestCredits == nil || remoteCredits.observedAt > newestCredits!.observedAt {
+                newestCredits = remoteCredits
+            }
+        }
+        codexResetCredits = newestCredits
+    }
+
+    private func combinedSnapshots(base: [Provider: UsageSnapshot], period: UsagePeriod, now: Date) -> [Provider: UsageSnapshot] {
+        var result = base
+        let periodStart = period.start(now: now)
+        for host in enabledRemoteHosts {
+            guard let remote = remoteSnapshotsByPeriod[period]?[host.id],
+                  remote.fetchedAt >= periodStart else { continue }
+            for (provider, remoteSnapshot) in remote.snapshots {
+                if let existing = result[provider] {
+                    var merged = existing.merging(remoteSnapshot)
+                    if merged.files > 0 || merged.tokens.total > 0 {
+                        merged.issues.removeAll {
+                            if case .noUsageLogs = $0 { return true }
+                            return false
+                        }
+                    }
+                    result[provider] = merged
+                } else {
+                    result[provider] = remoteSnapshot
+                }
+            }
+        }
+        applyKnownLimits(to: &result)
+        return result
+    }
+
     private func refreshClaudeAccount(force: Bool) {
         // Read every 5 minutes like Codex; a failed read keeps the last known value until the next one.
         let now = dependencies.now()
         if let last = claudeAccountRequestedAt, now.timeIntervalSince(last) < (force ? 10 : 300) { return }
         claudeAccountRequestedAt = now
         Task {
-            guard let limits = await dependencies.readClaudeAccount() else { return }
-            claudeAccountLimits = limits
-            mergeAccountLimits()
+            switch await dependencies.readClaudeAccount() {
+            case .available(let limits):
+                claudeTokenExpired = false
+                claudeTokenRenewError = nil
+                claudeAccountLimits = limits
+                mergeAccountLimits()
+            case .tokenExpired:
+                claudeTokenExpired = true
+                if autoRenewClaudeToken && showsClaudeTokenExpiredNotice {
+                    renewClaudeTokenIfNeeded(manual: false)
+                }
+            case .unavailable:
+                break
+            }
+        }
+    }
+
+    func renewClaudeTokenManually() {
+        renewClaudeTokenIfNeeded(manual: true)
+    }
+
+    private func renewClaudeTokenIfNeeded(manual: Bool) {
+        guard !claudeTokenRenewing else { return }
+        let now = dependencies.now()
+        if !manual {
+            guard showsClaudeTokenExpiredNotice else { return }
+            if let last = claudeTokenRenewAttemptedAt, now.timeIntervalSince(last) < 1800 { return }
+        }
+        claudeTokenRenewAttemptedAt = now
+        claudeTokenRenewing = true
+        claudeTokenRenewError = nil
+        Task {
+            let outcome = await dependencies.renewClaudeToken()
+            if outcome == .succeeded {
+                switch await dependencies.readClaudeAccount() {
+                case .available(let limits):
+                    claudeTokenExpired = false
+                    claudeTokenRenewError = nil
+                    claudeAccountLimits = limits
+                    rebuildDisplayedSnapshots()
+                case .tokenExpired, .unavailable:
+                    if manual {
+                        claudeTokenRenewError = localized(
+                            "Claude CLIを実行しましたがトークンを更新できませんでした。ターミナルで claude auth login を試してください。",
+                            "Ran Claude CLI, but the token is still expired. Try running claude auth login in Terminal.",
+                            language: language
+                        )
+                    }
+                }
+            } else if manual {
+                switch outcome {
+                case .notInstalled:
+                    claudeTokenRenewError = localized("claude コマンドが見つかりません。", "The claude command was not found.", language: language)
+                case .timedOut:
+                    claudeTokenRenewError = localized("Claude CLIの実行がタイムアウトしました。", "Claude CLI timed out.", language: language)
+                case .failed:
+                    claudeTokenRenewError = localized("Claude CLIでのトークン更新に失敗しました。", "Could not renew the token via Claude CLI.", language: language)
+                case .succeeded:
+                    break
+                }
+            }
+            claudeTokenRenewing = false
         }
     }
 
@@ -419,10 +571,12 @@ final class UsageStore {
             let finished = dependencies.now()
             switch read.resetCredits {
             case .available(let credits):
-                codexResetCredits = credits
+                localCodexResetCredits = credits
+                rebuildDisplayedSnapshots()
                 resetCreditsNextFetch = credits.nextFetch(after: finished)
             case .unavailable:
-                codexResetCredits = nil
+                localCodexResetCredits = nil
+                rebuildDisplayedSnapshots()
                 resetCreditsNextFetch = finished.addingTimeInterval(3600)
             case .failed:
                 // Offline, signed out, or Codex missing keeps the last known value; retry sooner.
@@ -589,6 +743,111 @@ final class UsageStore {
             cliStatus = dependencies.cliStatus()
             cliError = localized("CLIを削除できませんでした: \(cliErrorText(error))",
                                  "Could not remove CLI: \(cliErrorText(error))", language: language)
+        }
+    }
+
+    // MARK: - Remote SSH Sync
+
+    @discardableResult
+    func addRemoteHost(host rawHost: String, commandPath rawCommandPath: String = "") -> String? {
+        guard let validHost = RemoteHost.validatedHost(rawHost) else {
+            return localized("有効なSSHホスト名を入力してください（空白や先頭の - は使えません）。",
+                             "Enter a valid SSH host (no spaces or leading -).", language: language)
+        }
+        guard let validPath = RemoteHost.validatedCommandPath(rawCommandPath) else {
+            return localized("コマンドパスに制御文字は使えません。",
+                             "Command path cannot contain control characters.", language: language)
+        }
+        if remoteHosts.contains(where: { $0.host.caseInsensitiveCompare(validHost) == .orderedSame }) {
+            return localized("\(validHost) はすでに登録されています。",
+                             "\(validHost) is already registered.", language: language)
+        }
+        let entry = RemoteHost(host: validHost, commandPath: validPath, enabled: true)
+        remoteHosts.append(entry)
+        remoteStatuses[entry.id] = .idle
+        refreshRemotes(force: true)
+        return nil
+    }
+
+    func setRemoteHostEnabled(_ id: UUID, enabled: Bool) {
+        guard let index = remoteHosts.firstIndex(where: { $0.id == id }) else { return }
+        remoteHosts[index].enabled = enabled
+        if !enabled {
+            pruneRemoteCache(for: id)
+            remoteStatuses[id] = .idle
+            rebuildDisplayedSnapshots()
+        } else {
+            refreshRemotes(force: true)
+        }
+    }
+
+    func removeRemoteHost(_ id: UUID) {
+        remoteHosts.removeAll { $0.id == id }
+        remoteStatuses.removeValue(forKey: id)
+        pruneRemoteCache(for: id)
+        rebuildDisplayedSnapshots()
+    }
+
+    func syncRemotesNow() {
+        refreshRemotes(force: true)
+    }
+
+    private func pruneRemoteCache(for id: UUID) {
+        for periodKey in remoteSnapshotsByPeriod.keys {
+            remoteSnapshotsByPeriod[periodKey]?.removeValue(forKey: id)
+        }
+        remoteLimitsByHost.removeValue(forKey: id)
+        remoteCodexResetCreditsByHost.removeValue(forKey: id)
+        remoteRequestedAt.removeValue(forKey: id)
+    }
+
+    private func refreshRemotes(force: Bool) {
+        let hosts = enabledRemoteHosts
+        let providers = visibleProviders
+        guard !hosts.isEmpty, !providers.isEmpty else { return }
+        var targetPeriods = [period]
+        if let menuBarPeriod = menuBarScanPeriod { targetPeriods.append(menuBarPeriod) }
+        let now = dependencies.now()
+
+        for host in hosts {
+            for targetPeriod in targetPeriods {
+                let flightKey = "\(host.id.uuidString):\(targetPeriod.rawValue)"
+                if remoteInFlight.contains(flightKey) { continue }
+                if let last = remoteRequestedAt[host.id]?[targetPeriod],
+                   now.timeIntervalSince(last) < (force ? 5 : 60) {
+                    continue
+                }
+                remoteRequestedAt[host.id, default: [:]][targetPeriod] = now
+                remoteInFlight.insert(flightKey)
+                if force || remoteStatuses[host.id] == nil || remoteStatuses[host.id] == .idle {
+                    remoteStatuses[host.id] = .syncing
+                } else if case .failed = remoteStatuses[host.id] {
+                    remoteStatuses[host.id] = .syncing
+                }
+                Task {
+                    let result = await dependencies.fetchRemote(host, targetPeriod, providers)
+                    remoteInFlight.remove(flightKey)
+                    guard remoteHosts.contains(where: { $0.id == host.id && $0.enabled }) else { return }
+                    switch result {
+                    case .success(let remote):
+                        remoteSnapshotsByPeriod[targetPeriod, default: [:]][host.id] = remote
+                        var limitsMap = remoteLimitsByHost[host.id] ?? [:]
+                        for (provider, snapshot) in remote.snapshots {
+                            if let limits = snapshot.limits {
+                                limitsMap[provider] = limitsMap[provider]?.merging(limits) ?? limits
+                            }
+                        }
+                        remoteLimitsByHost[host.id] = limitsMap
+                        if let credits = remote.codexResetCredits {
+                            remoteCodexResetCreditsByHost[host.id] = credits
+                        }
+                        remoteStatuses[host.id] = .connected(remote.fetchedAt)
+                        rebuildDisplayedSnapshots()
+                    case .failure(let reason):
+                        remoteStatuses[host.id] = .failed(reason)
+                    }
+                }
+            }
         }
     }
 

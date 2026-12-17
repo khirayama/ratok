@@ -23,7 +23,8 @@ private struct Harness {
     }
 
     func store(claudeAccount: LimitSnapshot? = nil, antigravityAccount: LimitSnapshot? = nil) -> UsageStore {
-        UsageStore(dependencies: makeDependencies(logs: logs, now: now, claudeAccount: claudeAccount,
+        UsageStore(dependencies: makeDependencies(logs: logs, now: now,
+                                                  claudeAccount: claudeAccount.map(ClaudeAccountRead.available) ?? .unavailable,
                                                   antigravityAccount: antigravityAccount))
     }
 }
@@ -211,4 +212,158 @@ private struct Harness {
                   (["fr-FR"], .english), ([], .english)])
 func systemLanguageDefault(preferred: [String], expected: AppLanguage) {
     #expect(AppLanguage.systemDefault(preferredLanguages: preferred) == expected)
+}
+
+@MainActor
+@Test func remoteSyncMergesTokensLimitsAndClearsExpiredTokenNotice() async {
+    let harness = Harness()
+    harness.logs.answers[harness.today]?[.claude] = [.claude: snapshot(.claude, input: 100, limits: nil)]
+    let freshRemoteLimit = LimitSnapshot(
+        windows: [LimitWindow(id: "five_hour", title: "5時間", usedPercent: 18, resetsAt: nil, observedAt: harness.now.addingTimeInterval(60))],
+        observedAt: harness.now.addingTimeInterval(60)
+    )
+    let remoteCredits = ResetCreditSnapshot(availableCount: 3, credits: [], observedAt: harness.now.addingTimeInterval(60))
+    let deps = makeDependencies(
+        logs: harness.logs,
+        now: harness.now,
+        claudeAccount: .tokenExpired,
+        fetchRemote: { host, period, _ in
+            var remoteClaude = snapshot(.claude, input: 250, limits: freshRemoteLimit)
+            remoteClaude.usageByGroup = [UsageGroup(model: "claude-opus-4-6", effort: "high", tool: .claudeCode): TokenUsage(input: 250, output: 1)]
+            return .success(RemoteSyncSnapshot(
+                hostID: host.id,
+                host: host.host,
+                period: period,
+                snapshots: [.claude: remoteClaude],
+                codexResetCredits: remoteCredits,
+                fetchedAt: harness.now
+            ))
+        }
+    )
+    let store = UsageStore(dependencies: deps)
+    await store.refresh()
+    await waitUntil { store.claudeTokenExpired }
+    #expect(store.showsClaudeTokenExpiredNotice)
+
+    #expect(store.addRemoteHost(host: "-oBad") != nil)
+    #expect(store.addRemoteHost(host: "mac1") == nil)
+    #expect(store.addRemoteHost(host: "MAC1") != nil)
+
+    let hostID = store.remoteHosts[0].id
+    await waitUntil { store.remoteStatuses[hostID] == .connected(harness.now) }
+
+    #expect(store.snapshots[.claude]?.tokens.input == 350)
+    #expect(store.snapshots[.claude]?.limits?.windows.first?.usedPercent == 18)
+    #expect(store.codexResetCredits?.availableCount == 3)
+    #expect(!store.showsClaudeTokenExpiredNotice)
+
+    // Disabling immediately drops the remote contribution.
+    store.setRemoteHostEnabled(hostID, enabled: false)
+    #expect(store.snapshots[.claude]?.tokens.input == 100)
+    #expect(store.codexResetCredits == nil)
+    #expect(store.showsClaudeTokenExpiredNotice)
+
+    // Persistence check.
+    let reloaded = UsageStore(dependencies: deps)
+    #expect(reloaded.remoteHosts.count == 1)
+    #expect(reloaded.remoteHosts.first?.host == "mac1")
+    #expect(reloaded.remoteHosts.first?.enabled == false)
+
+    store.removeRemoteHost(hostID)
+    #expect(store.remoteHosts.isEmpty)
+}
+
+@MainActor
+@Test func autoRenewClaudeTokenDefaultsOffAndSkipsWhenFreshLimitsExist() async {
+    let harness = Harness()
+    harness.logs.answers[harness.today]?[.claude] = [.claude: snapshot(.claude, input: 100, limits: nil)]
+    var accountRead: ClaudeAccountRead = .tokenExpired
+    var renewCalls = 0
+    var deps = makeDependencies(
+        logs: harness.logs,
+        now: harness.now,
+        claudeAccount: .tokenExpired,
+        renewClaudeToken: {
+            renewCalls += 1
+            accountRead = .available(harness.limits)
+            return .succeeded
+        }
+    )
+    deps.readClaudeAccount = { accountRead }
+
+    let store = UsageStore(dependencies: deps)
+    #expect(!store.autoRenewClaudeToken)
+    await store.refresh()
+    await waitUntil { store.claudeTokenExpired }
+    #expect(renewCalls == 0)
+
+    store.autoRenewClaudeToken = true
+    await waitUntil { !store.claudeTokenExpired && !store.claudeTokenRenewing }
+    #expect(renewCalls == 1)
+    #expect(store.snapshots[.claude]?.limits == harness.limits)
+
+    // When fresh limits already exist (e.g. from local status line or SSH remote), auto-renew is skipped.
+    let harnessFresh = Harness()
+    var freshRenewCalls = 0
+    var freshAccount: ClaudeAccountRead = .unavailable
+    var freshNow = harnessFresh.now
+    var freshDeps = makeDependencies(
+        logs: harnessFresh.logs,
+        now: freshNow,
+        claudeAccount: .unavailable,
+        renewClaudeToken: {
+            freshRenewCalls += 1
+            return .succeeded
+        }
+    )
+    freshDeps.now = { freshNow }
+    freshDeps.readClaudeAccount = { freshAccount }
+    freshDeps.defaults.set(true, forKey: "autoRenewClaudeToken")
+    let freshStore = UsageStore(dependencies: freshDeps)
+    await freshStore.refresh()
+    freshAccount = .tokenExpired
+    freshNow = freshNow.addingTimeInterval(15)
+    await freshStore.refresh(manual: true)
+    await waitUntil { freshStore.claudeTokenExpired }
+    #expect(!freshStore.showsClaudeTokenExpiredNotice)
+    #expect(freshRenewCalls == 0)
+}
+
+@MainActor
+@Test func autoRenewRespectsCooldownAndManualRenewSurfacesErrors() async {
+    let harness = Harness()
+    harness.logs.answers[harness.today]?[.claude] = [.claude: snapshot(.claude, input: 100, limits: nil)]
+    var renewCalls = 0
+    var nextOutcome: ClaudeTokenRenewalResult = .notInstalled
+    var nextRead: ClaudeAccountRead = .tokenExpired
+    var deps = makeDependencies(
+        logs: harness.logs,
+        now: harness.now,
+        claudeAccount: .tokenExpired,
+        renewClaudeToken: {
+            renewCalls += 1
+            return nextOutcome
+        }
+    )
+    deps.readClaudeAccount = { nextRead }
+    deps.defaults.set(true, forKey: "autoRenewClaudeToken")
+
+    let store = UsageStore(dependencies: deps)
+    await store.refresh()
+    await waitUntil { renewCalls == 1 && !store.claudeTokenRenewing }
+    // Cooldown prevents repeated auto-renew within 30 minutes.
+    await store.refresh(manual: true)
+    #expect(renewCalls == 1)
+
+    // Manual renew surfaces errors and clears them once renewal succeeds.
+    store.renewClaudeTokenManually()
+    await waitUntil { renewCalls == 2 && !store.claudeTokenRenewing }
+    #expect(store.claudeTokenRenewError != nil)
+
+    nextOutcome = .succeeded
+    nextRead = .available(harness.limits)
+    store.renewClaudeTokenManually()
+    await waitUntil { renewCalls == 3 && !store.claudeTokenRenewing }
+    #expect(store.claudeTokenRenewError == nil)
+    #expect(!store.claudeTokenExpired)
 }

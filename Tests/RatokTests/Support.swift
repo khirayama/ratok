@@ -34,16 +34,20 @@ final class FakeLogs {
 
 @MainActor
 func makeDependencies(logs: FakeLogs, now: Date,
-                      claudeAccount: LimitSnapshot? = nil, codexAccount: LimitSnapshot? = nil,
+                      claudeAccount: ClaudeAccountRead = .unavailable, codexAccount: LimitSnapshot? = nil,
                       antigravityAccount: LimitSnapshot? = nil,
+                      renewClaudeToken: @escaping () async -> ClaudeTokenRenewalResult = { .failed },
+                      fetchRemote: @escaping (_ host: RemoteHost, _ period: UsagePeriod, _ providers: [Provider]) async -> Result<RemoteSyncSnapshot, RemoteSyncFailure> = { _, _, _ in .failure(.connectionFailed) },
                       language: AppLanguage = .english) -> UsageDependencies {
     UsageDependencies(
         now: { now },
         scanLogs: { await logs.scan($0, $1, $2, $3) },
         readClaudeAccount: { claudeAccount },
+        renewClaudeToken: renewClaudeToken,
         readCodexAccount: { CodexAccountRead(resetCredits: .unavailable, limits: codexAccount) },
         readAntigravityAccount: { antigravityAccount },
         readOpenCodeGo: { _ in .failed },
+        fetchRemote: fetchRemote,
         detectOpenCodeGoCredential: { nil },
         saveOpenCodeGoKey: { _ in },
         removeOpenCodeGoKey: {},
