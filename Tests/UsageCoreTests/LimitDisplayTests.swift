@@ -278,6 +278,27 @@ func codexResetCreditsClassifyOtherMessages(_ line: String, _ expected: ResetCre
     #expect(ClaudeAccount.accessToken(keychainData: nil, fileData: valid, now: now) == "new")
     #expect(ClaudeAccount.accessToken(keychainData: expired, fileData: nil, now: now) == nil)
     #expect(ClaudeAccount.accessToken(keychainData: nil, fileData: nil, now: now) == nil)
+    #expect(ClaudeAccount.lookupAccessToken(keychainData: expired, fileData: nil, now: now) == .expired)
+    #expect(ClaudeAccount.lookupAccessToken(keychainData: nil, fileData: nil, now: now) == .missing)
+    #expect(ClaudeAccount.lookupAccessToken(keychainData: expired, fileData: valid, now: now) == .valid("new"))
+}
+
+@Test func claudeRenewalCommandAndExecutableResolution() throws {
+    #expect(ClaudeAccount.renewalArguments.contains("-p"))
+    #expect(ClaudeAccount.renewalArguments.contains("--no-session-persistence"))
+    #expect(ClaudeAccount.renewalArguments.contains("--strict-mcp-config"))
+    let shell = ClaudeAccount.renewalShellCommand()
+    #expect(shell.contains("'--tools' ''"))
+    #expect(shell.hasSuffix("'.'"))
+
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ratok-claude-cli-\(UUID())")
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let binary = directory.appendingPathComponent("claude")
+    try Data("#!/bin/sh\nexit 0\n".utf8).write(to: binary)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binary.path)
+    let resolved = ClaudeAccount.resolveClaudeExecutable(environment: ["PATH": directory.path], home: directory)
+    #expect(resolved?.path == binary.path)
 }
 
 @Test func menuBarShowsSelectedWindowsInOrder() {

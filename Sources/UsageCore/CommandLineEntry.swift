@@ -68,8 +68,14 @@ public enum RatokCommandLine {
             let usd = cost.amountUSD.map { String(format: "%.6f", $0) } ?? "unavailable"
             print("\(endpoint.name) [\(endpoint.endpointName)]: input=\(snapshot.tokens.input) output=\(snapshot.tokens.output) cacheRead=\(snapshot.tokens.cacheRead) cacheWrite=\(snapshot.tokens.cacheWrite) files=\(snapshot.files) limits=\(snapshot.limits?.windows.count ?? 0) issues=\(snapshot.issues.count) apiEstimateUSD=\(usd) unpricedTokens=\(cost.unpricedTokens)")
         }
-        let account = await ClaudeAccount.readLimits()
-        print("Claude account limits: " + (account?.windows.map { "\($0.id)=\($0.usedPercent)%" }.joined(separator: " ") ?? "unavailable"))
+        switch await ClaudeAccount.readAccount() {
+        case .available(let account):
+            print("Claude account limits: " + account.windows.map { "\($0.id)=\($0.usedPercent)%" }.joined(separator: " "))
+        case .tokenExpired:
+            print("Claude account limits: token expired")
+        case .unavailable:
+            print("Claude account limits: unavailable")
+        }
         let antigravity = await Task.detached { AntigravityAccount.readLimits() }.value
         print("Antigravity limits: " + (antigravity?.windows.map { "\($0.id)=\($0.usedPercent)%" }.joined(separator: " ") ?? "unavailable"))
         if let key = OpenCodeGoCredentials.detect()?.key {
