@@ -222,4 +222,7 @@ func linesFitTheTerminalWidth(_ width: Int) {
     #expect(limit["usedPercent"] as? Double == 80)
     #expect(limit["expired"] as? Bool == false)
     #expect((provider["breakdown"] as? [[String: Any]])?.first?["model"] as? String == "gpt-6.2-sol")
+    let group = try #require((provider["groups"] as? [[String: Any]])?.first)
+    #expect(group["model"] as? String == "gpt-6.2-sol")
+    #expect(group["tool"] as? String == "codex")
 }
