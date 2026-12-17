@@ -25,6 +25,8 @@ ChatGPT・Claude・OpenCode Go・Gemini（Antigravity CLI）の使用状況を�
 - Codex CLI・Antigravity CLI（`agy`）を起動していなくても、5分ごとに制限を取得してリセットを反映
 - Claude Codeの既存status lineを保持する接続・解除
 - ターミナル用のダッシュボード（`ratok` / `RatokCLI --tui`）と、テキスト・JSONでの一括出力（`--once`／`--json`）。設定ウインドウの「一般」タブから`~/.local/bin/ratok`を作成・削除可能
+- オプトインのSSHリモート同期（既定はオフ）。設定ウインドウの「リモート」タブに他のMacを登録すると、非対話SSHで`ratok --json`を取得してトークン数と制限を統合
+- Claude CodeのOAuthトークンが期限切れで自動取得できない場合は、カード上に通知と手動更新ボタンを表示（status lineやSSHリモートから最新の制限が取得できている間は非表示）。「Claude」設定タブで最小構成の`claude -p`による自動更新（既定はオフ）も有効化可能
 
 ## ライセンス
 
